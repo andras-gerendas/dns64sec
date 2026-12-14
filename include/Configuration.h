@@ -40,7 +40,7 @@ class Configuration {
 
         /**
          * @brief The DNS port used when contacting delegators
-         * 
+         *
          */
         static constexpr uint16_t DELEGATION_DNS_PORT = 53U;
     private:
@@ -103,6 +103,8 @@ class Configuration {
          *
          */
         static constexpr uint16_t ARG_MAX_ATTEMPTS = 10U;
+
+        static constexpr uint16_t ARG_DEFAULT_TCP_PAYLOAD_SIZE = 2048U;
 
         /**
          * @brief Base 10 of integers used during parsing (stored as convenience)
@@ -249,6 +251,12 @@ class Configuration {
         uint16_t udpPayloadSize{MAX_NON_EDNS_PACKET};
 
         /**
+         * @brief The size of the TCP internal buffers
+         *
+         */
+        uint16_t tcpPayloadSize{ARG_DEFAULT_TCP_PAYLOAD_SIZE};
+
+        /**
          * @brief The current logging level of the program
          *
          */
@@ -347,7 +355,7 @@ class Configuration {
 
         /**
          * @brief Removes external resolvers
-         * 
+         *
          */
         void clearResolvers();
 
@@ -423,6 +431,10 @@ class Configuration {
 
         [[nodiscard]] auto getUdpPayloadSize() const -> uint16_t {
             return udpPayloadSize;
+        }
+
+        [[nodiscard]] auto getTcpPayloadSize() const -> uint16_t {
+            return tcpPayloadSize;
         }
 
         void setUdpPayloadSize(uint16_t udpPayloadSize) {

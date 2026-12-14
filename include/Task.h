@@ -14,6 +14,9 @@
 
 #include "Configuration.h"
 #include "DnsMessage.h"
+#include "EpollHandler.h"
+#include "SocketContext.h"
+#include "SocketProtocol.h"
 
 #include <array>
 #include <chrono>
@@ -34,6 +37,7 @@
 enum class TaskState : uint8_t {
     INITIAL,
     CREATE_SOCKET,
+    CREATE_SOCKET_RESULT,
     SEND_PACKET,
     RECEIVE_PACKET,
     PREPARE_FIRST_FORWARD,
@@ -94,7 +98,9 @@ enum class SocketCreationResult : uint8_t {
     SUCCESS,
     CREATION_FAILURE,
     RECEIVE_TIMEOUT_FAILURE,
-    SEND_TIMEOUT_FAILURE
+    SEND_TIMEOUT_FAILURE,
+    CONNECT_PENDING,
+    CONNECT_FAILURE,
 };
 
 class Task {
@@ -161,6 +167,12 @@ class Task {
         int remainingTimeouts{0};
 
         /**
+         * @brief The file descriptor of the epoll socket
+         *
+         */
+        int epoll_socket_fd{-1};
+
+        /**
          * @brief The file descriptor of the central timer
          *
          */
@@ -172,23 +184,25 @@ class Task {
          */
         const Configuration &configuration;
 
+        EpollHandler *handler{nullptr};
+
         /**
          * @brief The socket where the query was received from
          *
          */
-        int receiver_socket{};
+        SocketContext receiver_socket;
 
         /**
          * @brief The socket used for communicating with the resolver (or -1 if one is not active at the moment)
          *
          */
-        int query_socket{-1};
+        SocketContext query_socket;
 
         /**
          * @brief The socket used for performing delegation follow-up
-         * 
+         *
          */
-        int delegation_socket{-1};
+        SocketContext delegation_socket;
 
         /**
          * @brief The buffer possibly containing the request
@@ -228,7 +242,7 @@ class Task {
 
         /**
          * @brief The buffer possibly containing an address
-         * 
+         *
          */
         DnsMessage address_buffer;
 
@@ -258,7 +272,7 @@ class Task {
 
         /**
          * @brief Storage holding the address for delegation
-         * 
+         *
          */
         struct sockaddr_storage delegation_address {};
 
@@ -300,13 +314,13 @@ class Task {
 
         /**
          * @brief The type of buffer used for RRSig validation
-         * 
+         *
          */
         BufferType rrsigBuffer{BufferType::REQUEST_BUFFER};
 
         /**
          * @brief The type of the currently used request socket
-         * 
+         *
          */
         SocketType socketType{SocketType::RESOLVER_SOCKET};
 
@@ -328,14 +342,18 @@ class Task {
          */
         uint16_t attempt{0};
 
+        uint16_t total_bytes_to_receive{0};
+
+        uint16_t already_handled_bytes{0};
+
         /**
          * @brief The original query type to be restored after the request is sent out with the current query type
          *
          */
         DnsMessage::RecordType originalQueryType{DnsMessage::RecordType::NO_VALUE};
     public:
-        Task(const Configuration &configuration, int receiver_socket, std::unique_ptr<uint8_t[]> buffer, socklen_t sender_length, struct sockaddr_in6 sender, ssize_t receive_length) :
-            configuration(configuration), receiver_socket(receiver_socket), request_buffer(std::move(buffer), configuration.getUdpPayloadSize(), receive_length),
+        Task(const Configuration &configuration, int receiver_socket, SocketProtocol receiver_protocol, std::unique_ptr<uint8_t[]> buffer, socklen_t sender_length, struct sockaddr_in6 sender, ssize_t receive_length) :
+            configuration(configuration), receiver_socket{receiver_socket, receiver_protocol, true, this}, request_buffer(std::move(buffer), configuration.getUdpPayloadSize(), receive_length),
             sender_length(sender_length), sender(sender), udpPayloadSize(configuration.getUdpPayloadSize()) {
             start_time = std::chrono::steady_clock::now();
         }
@@ -409,7 +427,11 @@ class Task {
             central_socket_fd = socket;
         }
 
-        auto createSocket(const sockaddr_storage &address, int *socket_descriptor) -> SocketCreationResult;
+        void setEpollHandler(EpollHandler *handler) {
+            this->handler = handler;
+        }
+
+        auto createSocket(const sockaddr_storage &address, SocketContext *socket_context, SocketProtocol protocol) -> SocketCreationResult;
 
         /**
          * @brief Resets the start time to the current time and pushes its timer guard into the queue (if the timer is not armed, it arms the timer)
@@ -454,6 +476,8 @@ class Task {
         auto handleInitialState() -> bool;
 
         auto handleCreateSocketState() -> bool;
+
+        auto handleCreateSocketResultState() -> bool;
 
         auto handleSendPacketState() -> bool;
 
@@ -539,12 +563,20 @@ class Task {
             return currentQr;
         }
 
-        [[nodiscard]] auto getSocket() const -> int {
-            return query_socket;
+        [[nodiscard]] auto getReceiverContext() -> SocketContext* {
+            return &receiver_socket;
         }
 
-        [[nodiscard]] auto getDelegationSocket() const -> int {
-            return delegation_socket;
+        [[nodiscard]] auto getQueryContext() -> SocketContext* {
+            return &query_socket;
+        }
+
+        [[nodiscard]] auto getSocket() const -> int {
+            return query_socket.fd;
+        }
+
+        [[nodiscard]] auto getDelegationContext() -> SocketContext* {
+            return &delegation_socket;
         }
 
         [[nodiscard]] auto getCurrentResolver() const -> int {
@@ -570,6 +602,8 @@ class Task {
          */
         auto receivePacket(BufferType type) -> bool;
 
+        void removeSockets();
+
         auto getBufferByType(BufferType type) -> DnsMessage *;
 
         void setBufferByType(BufferType type, std::unique_ptr<uint8_t[]> buffer, ssize_t capacity = DnsMessage::DNS_HEADER_LENGTH);
@@ -585,12 +619,16 @@ class Task {
         auto sendRequest(BufferType type, DnsMessage::QrType qrType) -> bool;
 
         ~Task() {
-            if (query_socket > -1) {
-                close(query_socket);
+            if (query_socket.fd > -1) {
+                if (handler != nullptr) {
+                    handler->removeSocket(&query_socket);
+                }
             }
 
-            if (delegation_socket > -1) {
-                close(delegation_socket);
+            if (delegation_socket.fd > -1) {
+                if (handler != nullptr) {
+                    handler->removeSocket(&delegation_socket);
+                }
             }
         }
 };

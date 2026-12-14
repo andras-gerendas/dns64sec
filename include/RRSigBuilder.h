@@ -16,21 +16,21 @@
 #include "RRBuilder.h"
 
 class RRSigBuilder : public RRBuilder {
-    DnsMessage::RecordType typeCovered{0};
-    uint8_t algorithm{0};
-    uint8_t labels{0};
-    uint32_t originalTtl{0};
-    uint32_t signatureExpiration{0};
-    uint32_t signatureInception{0};
-    uint16_t keyTag{0};
-    std::string signersName;
-    std::string privateKey;
-    std::vector<uint8_t> signature;
+        DnsMessage::RecordType typeCovered{0};
+        uint8_t algorithm{0};
+        uint8_t labels{0};
+        uint32_t originalTtl{0};
+        uint32_t signatureExpiration{0};
+        uint32_t signatureInception{0};
+        uint16_t keyTag{0};
+        std::string signersName;
+        std::string privateKey;
+        std::vector<uint8_t> signature;
 
     public:
         RRSigBuilder(const std::string &name, DnsMessage::ClassType qclass = DnsMessage::ClassType::IN) : RRBuilder(name, DnsMessage::RecordType::RRSIG, qclass) {}
 
-        virtual void buildBody(DnsMessage &target, uint16_t lengthLocation) override {
+        virtual void buildBody(DnsMessage &target, uint16_t recordStart, uint16_t lengthLocation) override {
             target.addShort(static_cast<uint16_t>(typeCovered));
             target.addByte(algorithm);
             target.addByte(labels);
@@ -40,15 +40,15 @@ class RRSigBuilder : public RRBuilder {
             target.addShort(keyTag);
             target.generateName(signersName);
             target.setAnswerCount(target.getAnswerCount() + 1);
-            addSignature(target, lengthLocation);
+            addSignature(target, recordStart, lengthLocation);
         }
 
-        void addSignature(DnsMessage &target, uint16_t lengthLocation) {
+        void addSignature(DnsMessage &target, uint16_t recordStart, uint16_t lengthLocation) {
             auto signatureBuffer = std::make_unique<uint8_t[]>(DnsMessage::MAX_LEN_SIG_BUFFER);
 
             uint16_t signatureAfterName = lengthLocation - 8;
 
-            auto bufferPosition = target.generateSignature(signatureBuffer.get(), signatureAfterName, typeCovered);
+            auto bufferPosition = target.generateSignature(signatureBuffer.get(), recordStart, signatureAfterName, DnsMessage::SectionType::ANSWER, typeCovered);
 
             std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
 

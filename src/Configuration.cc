@@ -398,6 +398,10 @@ auto Configuration::loadConfigurationFromFile(std::ifstream &fileStream, std::ve
             return false;
         }
 
+        if (!validateInteger(line, "tcp_payload_size", tcpPayloadSize, MAX_NON_EDNS_PACKET)) {
+            return false;
+        }
+
         if (!parseSpecifierLine(receivers, line, "receivers")) {
             syslog(LOG_ERR, "Receiver identifiers given need to be less than processor count (%u)", std::thread::hardware_concurrency());
             return false;

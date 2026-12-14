@@ -15,12 +15,12 @@
 #include "RRBuilder.h"
 
 class NsBuilder : public RRBuilder {
-    std::string nameserver;
+        std::string nameserver;
 
     public:
         NsBuilder(const std::string &name, DnsMessage::ClassType qclass = DnsMessage::ClassType::IN) : RRBuilder(name, DnsMessage::RecordType::NS, qclass) {}
 
-        virtual void buildBody(DnsMessage &target, uint16_t /*lengthLocation*/) override {
+        virtual void buildBody(DnsMessage &target, uint16_t /*recordStart*/, uint16_t /*lengthLocation*/) override {
             target.generateName(nameserver);
             target.setAnswerCount(target.getAnswerCount() + 1);
         }

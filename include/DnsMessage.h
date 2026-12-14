@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 /**
  * @brief Helper structure for the 12-bit RCODE (DNS header + OPT record)
@@ -61,7 +62,7 @@ class DnsMessage {
 
         /**
          * @brief The mask for separating the lower 16-bits of a 32-bit integer
-         * 
+         *
          */
         static constexpr uint32_t LONG_BYTE_MASK = 0xFFFFU;
 
@@ -79,7 +80,7 @@ class DnsMessage {
 
         /**
          * @brief The shift value to bit shift two bytes
-         * 
+         *
          */
         static constexpr uint16_t TWO_BYTE_SHIFT = 0x10U;
 
@@ -89,6 +90,8 @@ class DnsMessage {
          */
         static constexpr uint16_t DNS_HEADER_LENGTH = 12U;
 
+        static constexpr uint8_t DNS_LABEL_LIST_MAX_LENGTH = 255U;
+
         /**
          * @brief The maximum size of the RRSIG signature buffer
          *
@@ -97,13 +100,13 @@ class DnsMessage {
 
         /**
          * @brief Length of an IPv4 address
-         * 
+         *
          */
         static constexpr uint8_t LEN_IPV4_ADDR = 4U;
 
         /**
          * @brief Length of an IPv6 address
-         * 
+         *
          */
         static constexpr uint8_t LEN_IPV6_ADDR = 16U;
 
@@ -127,7 +130,7 @@ class DnsMessage {
 
         /**
          * @brief The length of the fixed portion of a DS RDATA
-         * 
+         *
          */
         static constexpr uint16_t LEN_DS_RDATA_FIXED = 4U;
 
@@ -137,6 +140,10 @@ class DnsMessage {
          */
         static constexpr uint16_t LEN_RRSIG_FIXED = LEN_RR_FIXED + LEN_RRSIG_RDATA_FIXED;
 
+        static constexpr uint16_t LEN_NSEC3_RDATA_FIXED = 4U;
+
+        static constexpr uint16_t LEN_NSEC3_FIXED = LEN_RR_FIXED + LEN_NSEC3_RDATA_FIXED;
+
         /**
          * @brief The bitmask for identifying a pointer
          *
@@ -145,7 +152,7 @@ class DnsMessage {
 
         /**
          * @brief The bitmask for name compression offset
-         * 
+         *
          */
         static constexpr uint8_t COMPRESSION_OFFSET_MASK = 0x3FU;
 
@@ -157,25 +164,25 @@ class DnsMessage {
 
         /**
          * @brief Location of the Query Count field from the start of the DNS header
-         * 
+         *
          */
         static constexpr uint16_t QUERY_COUNT_LOCATION = 4U;
 
         /**
          * @brief Location of the Answer Count field from the start of the DNS header
-         * 
+         *
          */
         static constexpr uint16_t ANSWER_COUNT_LOCATION = 6U;
 
         /**
          * @brief Location of the Authority Count field from the start of the DNS header
-         * 
+         *
          */
         static constexpr uint16_t AUTHORITY_COUNT_LOCATION = 8U;
 
         /**
          * @brief Location of the Additional Count field from the start of the DNS header
-         * 
+         *
          */
         static constexpr uint16_t ADDITIONAL_COUNT_LOCATION = 10U;
 
@@ -312,6 +319,22 @@ class DnsMessage {
             DsRdata rdata;
         };
 
+        struct __attribute__((__packed__)) Nsec3Rdata {
+            uint8_t algorithm;
+            uint8_t flags;
+            uint16_t iterations;
+            uint8_t saltLength;
+
+            [[nodiscard]] auto getIterations() const -> uint16_t {
+                return ntohs(iterations);
+            }
+        };
+
+        struct __attribute__((__packed__)) Nsec3Header {
+            RrHeader header;
+            Nsec3Rdata rdata;
+        };
+
         /**
          * @brief The value of the QR part of the DNS header (whether the current message is a request or a response)
          *
@@ -418,145 +441,148 @@ class DnsMessage {
         };
 
         class RecordParser {
-            const DnsMessage &message;
-            uint16_t position{0};
-            uint16_t currentRecord{0};
-            SectionType currentSection{SectionType::QUESTION};
+                const DnsMessage &message;
+                uint16_t position{0};
+                uint16_t currentRecord{0};
+                SectionType currentSection{SectionType::QUESTION};
 
-            auto getNextSection(SectionType section) -> SectionType {
-                switch(section) {
-                    case SectionType::QUESTION:
-                        return SectionType::ANSWER;
-                    case SectionType::ANSWER:
-                        return SectionType::AUTHORITY;
-                    case SectionType::AUTHORITY:
-                        return SectionType::ADDITIONAL;
-                    default:
-                        return SectionType::QUESTION;
-                }
-            }
+                auto getNextSection(SectionType section) -> SectionType {
+                    switch(section) {
+                        case SectionType::QUESTION:
+                            return SectionType::ANSWER;
 
-            auto parseNextQuestion(SectionType section, RecordType recordType) -> std::pair<uint16_t, uint16_t> {
-                const uint16_t startPosition = position;
-                const uint16_t afterName = message.getNamePosition(startPosition);
+                        case SectionType::ANSWER:
+                            return SectionType::AUTHORITY;
 
-                if (afterName == 0) {
-                    return {0U, 0U};
+                        case SectionType::AUTHORITY:
+                            return SectionType::ADDITIONAL;
+
+                        default:
+                            return SectionType::QUESTION;
+                    }
                 }
 
-                const uint16_t newPosition = afterName + 4U;
+                auto parseNextQuestion(SectionType section, RecordType recordType) -> std::pair<uint16_t, uint16_t> {
+                    const uint16_t startPosition = position;
+                    const uint16_t afterName = message.getNamePosition(startPosition);
 
-                if (message.getSize() < newPosition) {
-                    return {0U, 0U};
-                }
+                    if (afterName == 0) {
+                        return {0U, 0U};
+                    }
 
-                position = newPosition;
-                currentRecord++;
-
-                if (SectionType::QUESTION == section && recordType == message.getRecordType(afterName)) {
-                    return {startPosition, afterName};
-                }
-
-                return {0U, 0U};
-            }
-
-            auto parseNextRecord(SectionType section, SectionType currentSection, RecordType recordType) -> std::pair<uint16_t, uint16_t> {
-                const uint16_t startPosition = position;
-                const uint16_t afterName = message.getNamePosition(startPosition);
-
-                const uint16_t newPosition = message.getRecordEnd(afterName);
-
-                if (0U == newPosition) {
-                    return {0U, 0U};
-                }
-
-                position = newPosition;
-                currentRecord++;
-
-                if (section == currentSection && message.getRecordType(afterName) == recordType) {
-                    return {startPosition, afterName};
-                }
-
-                return {0U, 0U};
-            }
-
-        public:
-            explicit RecordParser(const DnsMessage &message) : message(message) {}
-
-            /* TODO: Store the section start indexes to speed up the search when searched multiple times */
-            /* TODO: If a query was validated once, there's no need to check the size conformance */
-            /**
-             * @brief Returns the beginning and the end of the list of labels of an RR, or zero for both values if a valid RR cannot be found
-             *
-             * @param section The section to be examined
-             * @param recordType The RR type being searched
-             * @return std::pair<uint16_t, uint16_t> The beginning and the end position of the list of labels of the RR, or zero for both values if a valid RR cannot be found
-             */
-            auto parseNext(SectionType section, RecordType record) -> std::pair<uint16_t, uint16_t> {
-                if (0U == message.getSectionCount(section)) {
-                    return {0U, 0U};
-                }
-
-                if (position == 0U) {
-                    const uint16_t newPosition = DNS_HEADER_LENGTH;
+                    const uint16_t newPosition = afterName + 4U;
 
                     if (message.getSize() < newPosition) {
                         return {0U, 0U};
                     }
 
                     position = newPosition;
-                }
+                    currentRecord++;
 
-                if (currentSection == SectionType::QUESTION) {
-                    for (uint16_t i = currentRecord; i < message.getSectionCount(SectionType::QUESTION); i++) {
-                        auto result = parseNextQuestion(section, record);
-
-                        if (result.second != 0U) {
-                            return result;
-                        }
+                    if (SectionType::QUESTION == section && recordType == message.getRecordType(afterName)) {
+                        return {startPosition, afterName};
                     }
 
-                    currentSection = SectionType::ANSWER;
-                    currentRecord = 0U;
+                    return {0U, 0U};
+                }
 
-                    if (section == SectionType::QUESTION) {
+                auto parseNextRecord(SectionType section, SectionType currentSection, RecordType recordType) -> std::pair<uint16_t, uint16_t> {
+                    const uint16_t startPosition = position;
+                    const uint16_t afterName = message.getNamePosition(startPosition);
+
+                    const uint16_t newPosition = message.getRecordEnd(afterName);
+
+                    if (0U == newPosition) {
                         return {0U, 0U};
                     }
-                }
 
-                while(currentSection != SectionType::QUESTION) {
-                    for (uint16_t i = currentRecord; i < message.getSectionCount(currentSection); i++) {
-                        auto result = parseNextRecord(currentSection, section, record);
+                    position = newPosition;
+                    currentRecord++;
 
-                        if (result.second != 0U) {
-                            return result;
-                        }
+                    if (section == currentSection && message.getRecordType(afterName) == recordType) {
+                        return {startPosition, afterName};
                     }
 
-                    if (section == currentSection) {
-                        currentSection = getNextSection(currentSection);
+                    return {0U, 0U};
+                }
+
+            public:
+                explicit RecordParser(const DnsMessage &message) : message(message) {}
+
+                /* TODO: Store the section start indexes to speed up the search when searched multiple times */
+                /* TODO: If a query was validated once, there's no need to check the size conformance */
+                /**
+                 * @brief Returns the beginning and the end of the list of labels of an RR, or zero for both values if a valid RR cannot be found
+                 *
+                 * @param section The section to be examined
+                 * @param recordType The RR type being searched
+                 * @return std::pair<uint16_t, uint16_t> The beginning and the end position of the list of labels of the RR, or zero for both values if a valid RR cannot be found
+                 */
+                auto parseNext(SectionType section, RecordType record) -> std::pair<uint16_t, uint16_t> {
+                    if (0U == message.getSectionCount(section)) {
+                        return {0U, 0U};
+                    }
+
+                    if (position == 0U) {
+                        const uint16_t newPosition = DNS_HEADER_LENGTH;
+
+                        if (message.getSize() < newPosition) {
+                            return {0U, 0U};
+                        }
+
+                        position = newPosition;
+                    }
+
+                    if (currentSection == SectionType::QUESTION) {
+                        for (uint16_t i = currentRecord; i < message.getSectionCount(SectionType::QUESTION); i++) {
+                            auto result = parseNextQuestion(section, record);
+
+                            if (result.second != 0U) {
+                                return result;
+                            }
+                        }
+
+                        currentSection = SectionType::ANSWER;
                         currentRecord = 0U;
 
-                        return {0U, 0U};
+                        if (section == SectionType::QUESTION) {
+                            return {0U, 0U};
+                        }
                     }
 
-                    currentSection = getNextSection(currentSection);
-                    currentRecord = 0U;
+                    while(currentSection != SectionType::QUESTION) {
+                        for (uint16_t i = currentRecord; i < message.getSectionCount(currentSection); i++) {
+                            auto result = parseNextRecord(currentSection, section, record);
+
+                            if (result.second != 0U) {
+                                return result;
+                            }
+                        }
+
+                        if (section == currentSection) {
+                            currentSection = getNextSection(currentSection);
+                            currentRecord = 0U;
+
+                            return {0U, 0U};
+                        }
+
+                        currentSection = getNextSection(currentSection);
+                        currentRecord = 0U;
+                    }
+
+                    return {0U, 0U};
                 }
 
-                return {0U, 0U};
-            }
-
-            void reset() {
-                currentRecord = 0U;
-                currentSection = SectionType::QUESTION;
-                position = 0U;
-            }
+                void reset() {
+                    currentRecord = 0U;
+                    currentSection = SectionType::QUESTION;
+                    position = 0U;
+                }
         };
 
         /**
          * @brief Construct an empty Dns Message object
-         * 
+         *
          */
         DnsMessage() = default;
 
@@ -597,6 +623,8 @@ class DnsMessage {
             size += 4U;
         }
 
+        uint8_t countLabels(uint16_t position) const;
+
         void compressNames() const;
 
         void generateName(const std::string &name);
@@ -627,6 +655,59 @@ class DnsMessage {
 
         [[nodiscard]] auto compareLabelListsBinary(uint16_t firstStart, uint16_t secondStart) const -> int;
 
+        void binaryToNsecHash(uint16_t position, uint8_t size, char *result) noexcept;
+
+        auto nsecHashToBinary(uint16_t position, uint8_t *result) -> bool;
+
+        auto isTypeInNsecBitmap(uint16_t position, uint16_t type, bool isNsec3) -> std::optional<bool>;
+
+        auto getMatchingNsec3(uint16_t position) -> std::pair<uint16_t, uint16_t>;
+
+        auto getCommonSuffix(uint16_t target, uint16_t owner, uint16_t next) -> uint16_t;
+
+        auto getCoveringNsec3(uint16_t position) -> std::pair<uint16_t, uint16_t>;
+
+        auto getCoveringNsec(uint16_t position) -> std::pair<uint16_t, uint16_t>;
+
+        auto getNextHashedOwnerName(uint16_t position) -> uint16_t;
+
+        auto convertLabelListToString(uint16_t position, char *result) -> uint8_t {
+            uint16_t length = 0U;
+            uint16_t currentPos = position;
+            uint16_t currentLength = 0U;
+
+            while(length < DNS_LABEL_LIST_MAX_LENGTH) {
+                currentPos = followPointer(currentPos);
+
+                if (currentPos == 0U) {
+                    return 0U;
+                }
+
+                if (buffer[currentPos] == 0U) {
+                    result[length] = '.';
+                    length += 1U;
+                    break;
+                }
+
+                if (currentLength > 0U) {
+                    currentLength--;
+                    result[length] = buffer[currentPos];
+                    length++;
+                } else {
+                    currentLength = buffer[currentPos];
+
+                    if (length > 0) {
+                        result[length] = '.';
+                        length++;
+                    }
+                }
+
+                currentPos++;
+            }
+
+            return length;
+        }
+
         void copyBuffer(DnsMessage *target) const;
 
         [[nodiscard]] auto copyLabelListAsParent(DnsMessage *target) const -> bool;
@@ -641,8 +722,8 @@ class DnsMessage {
                     }
 
                     position = static_cast<uint16_t>(
-                        (static_cast<uint32_t>(buffer[position] & COMPRESSION_OFFSET_MASK) << BYTE_SHIFT)
-                        | static_cast<uint32_t>(buffer[position + 1U]));
+                                   (static_cast<uint32_t>(buffer[position] & COMPRESSION_OFFSET_MASK) << BYTE_SHIFT)
+                                   | static_cast<uint32_t>(buffer[position + 1U]));
                 }
 
                 break;
@@ -651,7 +732,7 @@ class DnsMessage {
             return position;
         }
 
-        [[nodiscard]] auto generateSignature(uint8_t *signatureBuffer, uint16_t rrsigAfterName, RecordType queryType) const -> size_t;
+        [[nodiscard]] auto generateSignature(uint8_t *signatureBuffer, uint16_t rrsigStart, uint16_t rrsigAfterName, SectionType sectionType, RecordType queryType) const -> size_t;
 
         /**
          * @brief Converts a 16-bit integer from network order to host order
@@ -661,8 +742,8 @@ class DnsMessage {
          */
         [[nodiscard]] auto getShortAt(uint16_t position) const -> uint16_t {
             return static_cast<uint16_t>(
-                (static_cast<uint32_t>(buffer[position]) << BYTE_SHIFT
-                | static_cast<uint32_t>(buffer[position + 1U])));
+                       (static_cast<uint32_t>(buffer[position]) << BYTE_SHIFT
+                        | static_cast<uint32_t>(buffer[position + 1U])));
         }
 
         /**
@@ -673,9 +754,9 @@ class DnsMessage {
          */
         [[nodiscard]] auto getIntegerAt(uint16_t position) const -> uint32_t {
             return (static_cast<uint32_t>(buffer[position]) << (BYTE_SHIFT * 3U))
-                    | (static_cast<uint32_t>(buffer[position + 1U]) << TWO_BYTE_SHIFT)
-                    | (static_cast<uint32_t>(buffer[position + 2U]) << BYTE_SHIFT)
-                    |  static_cast<uint32_t>(buffer[position + 3U]);
+                   | (static_cast<uint32_t>(buffer[position + 1U]) << TWO_BYTE_SHIFT)
+                   | (static_cast<uint32_t>(buffer[position + 2U]) << BYTE_SHIFT)
+                   |  static_cast<uint32_t>(buffer[position + 3U]);
         }
 
         /**
@@ -812,6 +893,16 @@ class DnsMessage {
             return nextValue;
         }
 
+        [[nodiscard]] auto getNextLabelString(const char *buffer, uint8_t position) const -> uint8_t {
+            for (int i = position; i < DNS_LABEL_LIST_MAX_LENGTH; i++) {
+                if (buffer[i] == '.') {
+                    return i + 1;
+                }
+            }
+
+            return 0;
+        }
+
         [[nodiscard]] auto getPreviousLabel(uint16_t position, uint16_t currentLabelPosition) const -> uint16_t {
             while(buffer[position] > 0U) {
                 position = followPointer(position);
@@ -856,10 +947,13 @@ class DnsMessage {
             switch (section) {
                 case SectionType::QUESTION:
                     return getShortAt(QUERY_COUNT_LOCATION);
+
                 case SectionType::ANSWER:
                     return getShortAt(ANSWER_COUNT_LOCATION);
+
                 case SectionType::AUTHORITY:
                     return getShortAt(AUTHORITY_COUNT_LOCATION);
+
                 case SectionType::ADDITIONAL:
                     return getShortAt(ADDITIONAL_COUNT_LOCATION);
             }
@@ -1122,7 +1216,11 @@ class DnsMessage {
             return htons(header->rdata.typeCovered) == static_cast<uint16_t>(type);
         }
 
-        [[nodiscard]] auto validateRrSigSignature(RecordType recordType, uint16_t rrsigAfterName, const DnsMessage &dnsKeyMessage) const -> SignatureValidationResult;
+        [[nodiscard]] auto validateRrSigSignature(SectionType sectionType, RecordType recordType, uint16_t rrsigStart, uint16_t rrsigAfterName, const DnsMessage &dnsKeyMessage) const -> SignatureValidationResult;
+
+        [[nodiscard]] auto getHeader() const -> DnsHeader* {
+            return reinterpret_cast<DnsHeader *>(buffer.get());
+        }
 
         [[nodiscard]] auto getOptRecord(uint16_t position) const -> OptRecord* {
             return reinterpret_cast<OptRecord *>(&buffer[position]);
@@ -1138,6 +1236,10 @@ class DnsMessage {
 
         [[nodiscard]] auto getDsHeader(uint16_t position) const -> DsHeader* {
             return reinterpret_cast<DsHeader *>(&buffer[position]);
+        }
+
+        [[nodiscard]] auto getNsec3Header(uint16_t position) const -> Nsec3Header* {
+            return reinterpret_cast<Nsec3Header *>(&buffer[position]);
         }
 
         [[nodiscard]] auto getRrHeader(uint16_t position) const -> RrHeader* {
@@ -1166,6 +1268,12 @@ class DnsMessage {
             accumulator += (accumulator >> TWO_BYTE_SHIFT) & LONG_BYTE_MASK;
 
             return accumulator & LONG_BYTE_MASK;
+        }
+
+        void resize(uint16_t capacity) {
+            buffer.reset(new uint8_t[capacity]);
+            size = 0;
+            this->capacity = capacity;
         }
 };
 

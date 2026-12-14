@@ -21,16 +21,16 @@
 #include <openssl/rsa.h>
 
 class DnskeyBuilder : public RRBuilder {
-    uint16_t flags{0};
-    uint8_t protocol{0};
-    uint8_t algorithm{0};
-    std::string privateKey;
-    std::string publicKey;
+        uint16_t flags{0};
+        uint8_t protocol{0};
+        uint8_t algorithm{0};
+        std::string privateKey;
+        std::string publicKey;
 
     public:
         DnskeyBuilder(const std::string &name, DnsMessage::ClassType qclass = DnsMessage::ClassType::IN) : RRBuilder(name, DnsMessage::RecordType::DNSKEY, qclass) {}
 
-        virtual void buildBody(DnsMessage &target, uint16_t /*lengthLocation*/) override {
+        virtual void buildBody(DnsMessage &target, uint16_t /*recordStart*/, uint16_t /*lengthLocation*/) override {
             target.addShort(flags);
             target.addByte(protocol);
             target.addByte(algorithm);
@@ -66,7 +66,7 @@ class DnskeyBuilder : public RRBuilder {
 
             BIGNUM *e_raw = nullptr;
             BnPtr e_param;
-            
+
             if (!EVP_PKEY_get_bn_param(pkey.get(), OSSL_PKEY_PARAM_RSA_E, &e_raw)) {
                 return;
             }
@@ -129,7 +129,7 @@ class DnskeyBuilder : public RRBuilder {
 
             return *this;
         }
-        
+
         DnskeyBuilder& setProtocol(uint8_t protocol) {
             this->protocol = protocol;
 

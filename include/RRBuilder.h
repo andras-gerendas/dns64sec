@@ -15,11 +15,11 @@
 #include "DnsMessage.h"
 
 class RRBuilder {
-    std::string name;
-    DnsMessage::RecordType type;
-    DnsMessage::ClassType qclass;
-    uint32_t ttl{0};
-    uint16_t rdlength{0};
+        std::string name;
+        DnsMessage::RecordType type;
+        DnsMessage::ClassType qclass;
+        uint32_t ttl{0};
+        uint16_t rdlength{0};
 
     protected:
         uint16_t setBit(uint16_t currentValue, uint8_t position) {
@@ -30,11 +30,13 @@ class RRBuilder {
         RRBuilder(const std::string &name, DnsMessage::RecordType type, DnsMessage::ClassType qclass) : name(name), type(type), qclass(qclass) {}
 
         void build(DnsMessage &target) {
+            uint16_t recordStart = target.getSize();
+
             buildHeader(target);
 
             auto lengthLocation = target.getSize() - 2;
 
-            buildBody(target, lengthLocation);
+            buildBody(target, recordStart, lengthLocation);
 
             target.setShortAt(lengthLocation, target.getSize() - lengthLocation - 2);
         }
@@ -47,7 +49,7 @@ class RRBuilder {
             target.addShort(rdlength);
         }
 
-        virtual void buildBody(DnsMessage &target, uint16_t lengthLocation) = 0;
+        virtual void buildBody(DnsMessage &target, uint16_t recordStart, uint16_t lengthLocation) = 0;
 
         RRBuilder& setTtl(uint32_t ttl) {
             this->ttl = ttl;

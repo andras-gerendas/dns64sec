@@ -149,7 +149,7 @@ void DnsMessage::addOPT(uint16_t udpPayloadSize, ResponseCode responseCode, uint
     generateName("");
     addShort(static_cast<uint16_t>(RecordType::OPT));
     addShort(udpPayloadSize);
-    
+
     auto codeValue = static_cast<uint16_t>(responseCode);
     auto *extendedRcode = reinterpret_cast<ExtendedRcode*>(&codeValue);
 
@@ -160,6 +160,378 @@ void DnsMessage::addOPT(uint16_t udpPayloadSize, ResponseCode responseCode, uint
     addShort(0);
 
     setAdditionalCount(getAdditionalCount() + 1U);
+}
+
+uint8_t DnsMessage::countLabels(uint16_t position) const {
+    uint8_t count{};
+    uint16_t length = 0U;
+
+    while(length < DnsMessage::DNS_LABEL_LIST_MAX_LENGTH) {
+        /** TODO: Shouldn't follow pointers until eternity */
+        position = followPointer(position);
+
+        if (position == 0U) {
+            return 0U;
+        }
+
+        if (buffer[position] == 0U) {
+            length += 1U;
+            break;
+        }
+
+        length += buffer[position] + 1;
+        position += buffer[position] + 1;
+        count++;
+    }
+
+    return count;
+}
+
+void DnsMessage::binaryToNsecHash(uint16_t position, uint8_t size, char *result) noexcept {
+    static constexpr char kAlpha[] = "0123456789abcdefghijklmnopqrstuv";
+
+    uint8_t hash[20];
+    unsigned int len = 0;
+
+    EVP_Digest(&buffer[position], size, hash, &len, EVP_sha1(), nullptr);
+
+    for (int block = 0; block < 4; ++block) {
+        const uint8_t* p = hash + block * 5;
+
+        uint64_t v = (uint64_t(p[0]) << 32) | (uint64_t(p[1]) << 24) | (uint64_t(p[2]) << 16) |
+                     (uint64_t(p[3]) <<  8) | uint64_t(p[4]);
+
+        char* dst = result + block * 8;
+        dst[0] = kAlpha[(v >> 35) & 0x1F];
+        dst[1] = kAlpha[(v >> 30) & 0x1F];
+        dst[2] = kAlpha[(v >> 25) & 0x1F];
+        dst[3] = kAlpha[(v >> 20) & 0x1F];
+        dst[4] = kAlpha[(v >> 15) & 0x1F];
+        dst[5] = kAlpha[(v >> 10) & 0x1F];
+        dst[6] = kAlpha[(v >>  5) & 0x1F];
+        dst[7] = kAlpha[ v        & 0x1F];
+    }
+}
+
+auto DnsMessage::nsecHashToBinary(uint16_t position, uint8_t *result) -> bool {
+    auto characterToValue = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+
+        if (c >= 'A' && c <= 'V') return c - 'A' + 10;
+
+        if (c >= 'a' && c <= 'v') return c - 'a' + 10;
+
+        return -1;
+    };
+
+    uint32_t local_buffer = 0;
+    int bits_left = 0;
+
+    for (uint8_t i = 0; i < 20; i++) {
+        int val = characterToValue(buffer[i + position]);
+
+        if (val < 0) {
+            return false;
+        }
+
+        local_buffer = (local_buffer << 5) | static_cast<uint32_t>(val);
+        bits_left += 5;
+
+        if (bits_left >= 8) {
+            bits_left -= 8;
+            result[i] = static_cast<uint8_t>((local_buffer >> bits_left) & 0xFF);
+        }
+    }
+
+    if (bits_left >= 5 || (local_buffer & ((1u << bits_left) - 1)) != 0) {
+        return false;
+    }
+
+    return true;
+}
+
+auto DnsMessage::isTypeInNsecBitmap(uint16_t startingPosition, uint16_t type, bool isNsec3) -> std::optional<bool> {
+    uint16_t rdataStart = startingPosition + DnsMessage::LEN_RR_FIXED;
+    uint16_t recordLength{};
+    uint16_t position{};
+
+    if (isNsec3) {
+        auto *header = getNsec3Header(startingPosition);
+
+        recordLength = header->header.getLength();
+        position = DnsMessage::LEN_NSEC3_RDATA_FIXED;
+
+        if (recordLength < position + 1 + header->rdata.saltLength) {
+            return std::nullopt;
+        }
+
+        position += 1 + header->rdata.saltLength;
+
+        if (recordLength < position + 1 + buffer[rdataStart + position]) {
+            return std::nullopt;
+        }
+
+        position += 1 + buffer[rdataStart + position];
+
+        if (position == recordLength) {
+            return false;
+        }
+    } else {
+        auto *header = getRrHeader(startingPosition);
+
+        recordLength = header->getLength();
+        position = getNamePosition(rdataStart) - rdataStart;
+
+        if (position == 0) {
+            return std::nullopt;
+        }
+    }
+
+    uint8_t targetWindow = static_cast<uint8_t>(type >> DnsMessage::BYTE_SHIFT);
+    uint8_t targetLow = static_cast<uint8_t>(type & DnsMessage::BYTE_MASK);
+    size_t  targetByte = targetLow / 8;
+    uint8_t targetMask = static_cast<uint8_t>(0x80u >> (targetLow % 8));
+
+    int previousWindow = -1;
+    bool found = false;
+
+    while(position < recordLength) {
+        if (recordLength - position < 2) {
+            return std::nullopt;
+        }
+
+        uint8_t window = buffer[rdataStart + position];
+        uint8_t length = buffer[rdataStart + position + 1];
+
+        position += 2;
+
+        if (static_cast<int>(window) <= previousWindow || length == 0 || length > 32) {
+            return std::nullopt;
+        }
+
+        if (recordLength - position < length) {
+            return std::nullopt;
+        }
+
+        if (buffer[rdataStart + position + length - 1] == 0) {
+            return std::nullopt;
+        }
+
+        if (window == targetWindow && targetByte < length) {
+            if ((buffer[rdataStart + position + targetByte] & targetMask) != 0) {
+                found = true;
+            }
+        }
+
+        previousWindow = window;
+        position += length;
+    }
+
+    return found;
+}
+
+auto DnsMessage::getMatchingNsec3(uint16_t position) -> std::pair<uint16_t, uint16_t> {
+    const uint16_t labelEndPosition = getNamePosition(position);
+
+    if (labelEndPosition == 0) {
+        return {0, 0};
+    }
+
+    std::array<char, 32U> shaHash;
+
+    binaryToNsecHash(position, labelEndPosition - position, shaHash.data());
+
+    DnsMessage::RecordParser parser(*this);
+
+    while (true) {
+        auto [nsecStart, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+        if (0 == nsecStart) {
+            break;
+        }
+
+        if (buffer[nsecStart] != 32) {
+            continue;
+        }
+
+        if (0 == memcmp(shaHash.data(), &getBuffer()[nsecStart + 1], 32)) {
+            return {nsecStart, nsecAfterName};
+        }
+    }
+
+    return {0, 0};
+}
+
+auto DnsMessage::getCommonSuffix(uint16_t target, uint16_t owner, uint16_t next) -> uint16_t {
+    uint16_t firstLabelLocation = 34464U;
+    uint16_t secondLabelLocation = 34464U;
+    uint16_t thirdLabelLocation = 34464U;
+
+    while (true) {
+        /** TODO: It is enough to check if the pointers are equal if it's only pointers */
+        const uint16_t firstPreviousLabel = getPreviousLabel(target, firstLabelLocation);
+
+        if (firstPreviousLabel == 0U) {
+            return 0U;
+        }
+
+        if (firstPreviousLabel == firstLabelLocation) {
+            return firstLabelLocation;
+        }
+
+        const uint16_t secondPreviousLabel = getPreviousLabel(owner, secondLabelLocation);
+
+        if (secondPreviousLabel == 0U) {
+            return 0U;
+        }
+
+        if (secondPreviousLabel == secondLabelLocation) {
+            return firstLabelLocation;
+        }
+
+        const uint16_t thirdPreviousLabel = getPreviousLabel(next, thirdLabelLocation);
+
+        if (thirdPreviousLabel == 0U) {
+            return 0U;
+        }
+
+        if (thirdPreviousLabel == thirdLabelLocation) {
+            return firstLabelLocation;
+        }
+
+        firstLabelLocation = firstPreviousLabel;
+        secondLabelLocation = secondPreviousLabel;
+        thirdLabelLocation = thirdPreviousLabel;
+    }
+}
+
+auto DnsMessage::getCoveringNsec3(uint16_t position) -> std::pair<uint16_t, uint16_t> {
+    const uint16_t labelEndPosition = getNamePosition(position);
+
+    if (labelEndPosition == 0) {
+        return {0, 0};
+    }
+
+    uint8_t targetHash[20];
+    unsigned int len = 0;
+
+    EVP_Digest(&buffer[position], labelEndPosition - position, targetHash, &len, EVP_sha1(), nullptr);
+
+    DnsMessage::RecordParser parser(*this);
+
+    while (true) {
+        auto [nsecStart, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+        if (0 == nsecStart) {
+            break;
+        }
+
+        if (buffer[nsecStart] != 32) {
+            continue;
+        }
+
+        uint8_t ownerHash[20];
+
+        if (!nsecHashToBinary(nsecStart + 1, ownerHash)) {
+            continue;
+        }
+
+        uint16_t nextPosition = getNextHashedOwnerName(nsecAfterName);
+
+        const int cmp_owner_next = std::memcmp(ownerHash, &buffer[nextPosition], 20);
+        const int cmp_owner_target = std::memcmp(ownerHash, targetHash, 20);
+        const int cmp_target_next = std::memcmp(targetHash, &buffer[nextPosition], 20);
+
+        /** Covers owner < target < next */
+        if (cmp_owner_next < 0) {
+            if ((cmp_owner_target < 0) && (cmp_target_next < 0)) {
+                return {nsecStart, nsecAfterName};
+            }
+        }
+
+        /** Covers target > owner OR target < next */
+        if (cmp_owner_next > 0) {
+            if ((cmp_owner_target < 0) || (cmp_target_next < 0)) {
+                return {nsecStart, nsecAfterName};
+            }
+        }
+
+        /** Covers single-record zone */
+        if (cmp_owner_target != 0) {
+            return {nsecStart, nsecAfterName};
+        }
+    }
+
+    return {0, 0};
+}
+
+auto DnsMessage::getCoveringNsec(uint16_t position) -> std::pair<uint16_t, uint16_t> {
+    const uint16_t labelEndPosition = getNamePosition(position);
+
+    if (labelEndPosition == 0) {
+        return {0, 0};
+    }
+
+    DnsMessage::RecordParser parser(*this);
+
+    while (true) {
+        auto [nsecStart, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC);
+
+        if (0 == nsecStart) {
+            break;
+        }
+
+        const int cmp_owner_next = compareLabelListsName(nsecStart, nsecAfterName);
+        const int cmp_owner_target = compareLabelListsName(nsecStart, position);
+        const int cmp_target_next = compareLabelListsName(position, nsecAfterName);
+
+        /** Covers owner < target < next */
+        if (cmp_owner_next < 0) {
+            if ((cmp_owner_target < 0) && (cmp_target_next < 0)) {
+                return {nsecStart, nsecAfterName};
+            }
+        }
+
+        /** Covers target > owner OR target < next */
+        if (cmp_owner_next > 0) {
+            if ((cmp_owner_target < 0) || (cmp_target_next < 0)) {
+                return {nsecStart, nsecAfterName};
+            }
+        }
+
+        /** Covers single-record zone */
+        if (cmp_owner_target != 0) {
+            return {nsecStart, nsecAfterName};
+        }
+    }
+
+    return {0, 0};
+}
+
+auto DnsMessage::getNextHashedOwnerName(uint16_t startingPosition) -> uint16_t {
+    auto *header = getNsec3Header(startingPosition);
+
+    uint16_t rdataStart = startingPosition + DnsMessage::LEN_RR_FIXED;
+    uint16_t recordLength = header->header.getLength();
+    uint16_t position = DnsMessage::LEN_NSEC3_RDATA_FIXED;
+
+    if (recordLength < position + 1 + header->rdata.saltLength) {
+        return false;
+    }
+
+    position += 1 + header->rdata.saltLength;
+
+    if (recordLength < position + 1 + buffer[rdataStart + position]) {
+        return false;
+    }
+
+    if (buffer[rdataStart + position] < 20) {
+        return false;
+    }
+
+    position += 1;
+
+    return position + rdataStart;
 }
 
 auto DnsMessage::compareLabelListsBinary(uint16_t firstStart, uint16_t secondStart) const -> int {
@@ -215,6 +587,7 @@ auto DnsMessage::compareLabelListsName(uint16_t firstStart, uint16_t secondStart
 
     while (true) {
         /** TODO: It is enough to check if the pointers are equal if it's only pointers */
+        /** TODO: Check for zero return value as it indicates error */
         const uint16_t firstPreviousLabel = getPreviousLabel(firstStart, firstLabelLocation);
         const uint16_t secondPreviousLabel = getPreviousLabel(secondStart, secondLabelLocation);
 
@@ -265,7 +638,7 @@ void DnsMessage::compressNames() const {
         if (position == 0U) {
             return;
         }
-    }    
+    }
 }
 
 void DnsMessage::copyBuffer(DnsMessage *target) const {
@@ -339,7 +712,7 @@ void DnsMessage::generateName(const std::string &name) {
     }
 }
 
-auto DnsMessage::generateSignature(uint8_t *signatureBuffer, uint16_t rrsigAfterName, RecordType queryType) const -> size_t {
+auto DnsMessage::generateSignature(uint8_t *signatureBuffer, uint16_t rrsigStart, uint16_t rrsigAfterName, SectionType sectionType, RecordType queryType) const -> size_t {
     auto *rrsigHeader = getRrsigHeader(rrsigAfterName);
 
     size_t bufferPosition = 0U;
@@ -352,16 +725,20 @@ auto DnsMessage::generateSignature(uint8_t *signatureBuffer, uint16_t rrsigAfter
     memcpy(signatureBuffer, &rrsigHeader->rdata.typeCovered, signerNameLength + DnsMessage::LEN_RRSIG_RDATA_FIXED);
 
     bufferPosition += signerNameLength + DnsMessage::LEN_RRSIG_RDATA_FIXED;
-    
+
     std::vector<std::pair<uint16_t, uint16_t>> records;
 
     DnsMessage::RecordParser answerParser(*this);
 
     while(true) {
-        auto [recordStart, recordAfterName] = answerParser.parseNext(DnsMessage::SectionType::ANSWER, queryType);
+        auto [recordStart, recordAfterName] = answerParser.parseNext(sectionType, queryType);
 
         if (recordAfterName == 0U) {
             break;
+        }
+
+        if (compareLabelListsBinary(recordStart, rrsigStart) != 0) {
+            continue;
         }
 
         records.push_back(std::pair(recordStart, recordAfterName));
@@ -379,7 +756,7 @@ auto DnsMessage::generateSignature(uint8_t *signatureBuffer, uint16_t rrsigAfter
         if (nameComparisonResult > 0) {
             return false;
         }
-        
+
         auto *firstRecordHeader = getRrHeader(std::get<1>(first));
         auto *secondRecordHeader = getRrHeader(std::get<1>(second));
 
@@ -412,7 +789,7 @@ auto DnsMessage::generateSignature(uint8_t *signatureBuffer, uint16_t rrsigAfter
                 if (firstByte < secondByte) {
                     return true;
                 }
-                
+
                 if (firstByte > secondByte) {
                     return false;
                 }
@@ -682,9 +1059,11 @@ auto DnsMessage::printName(std::ostream &stream, const std::string &name, uint16
             } else {
                 stream << static_cast<char>(buffer[currentPos]);
             }
+
             currentLength--;
         } else {
             currentLength = buffer[currentPos];
+
             if (!isCompact) {
                 printNumber(stream, "", currentLength, 1U, isCompact);
             } else if (length > 0) {
@@ -758,108 +1137,143 @@ void DnsMessage::printQType(std::ostream &stream, const std::string &name, uint1
         case RecordType::A:
             stringValue = "A";
             break;
+
         case RecordType::NS:
             stringValue = "NS";
             break;
+
         case RecordType::CNAME:
             stringValue = "CNAME";
             break;
+
         case RecordType::SOA:
             stringValue = "SOA";
             break;
+
         case RecordType::PTR:
             stringValue = "PTR";
             break;
+
         case RecordType::MX:
             stringValue = "MX";
             break;
+
         case RecordType::TXT:
             stringValue = "TXT";
             break;
+
         case RecordType::RP:
             stringValue = "RP";
             break;
+
         case RecordType::AFSDB:
             stringValue = "AFSDB";
             break;
+
         case RecordType::SIG:
             stringValue = "SIG";
             break;
+
         case RecordType::KEY:
             stringValue = "KEY";
             break;
+
         case RecordType::AAAA:
             stringValue = "AAAA";
             break;
+
         case RecordType::LOC:
             stringValue = "LOC";
             break;
+
         case RecordType::SRV:
             stringValue = "SRV";
             break;
+
         case RecordType::NAPTR:
             stringValue = "NAPTR";
             break;
+
         case RecordType::KX:
             stringValue = "KX";
             break;
+
         case RecordType::CERT:
             stringValue = "CERT";
             break;
+
         case RecordType::DNAME:
             stringValue = "DNAME";
             break;
+
         case RecordType::OPT:
             stringValue = "OPT";
             break;
+
         case RecordType::APL:
             stringValue = "APL";
             break;
+
         case RecordType::DS:
             stringValue = "DS";
             break;
+
         case RecordType::SSHFP:
             stringValue = "SSHFP";
             break;
+
         case RecordType::IPSECKEY:
             stringValue = "IPSECKEY";
             break;
+
         case RecordType::RRSIG:
             stringValue = "RRSIG";
             break;
+
         case RecordType::NSEC:
             stringValue = "NSEC";
             break;
+
         case RecordType::DNSKEY:
             stringValue = "DNSKEY";
             break;
+
         case RecordType::DHCID:
             stringValue = "DHCID";
             break;
+
         case RecordType::NSEC3:
             stringValue = "NSEC3";
             break;
+
         case RecordType::NSEC3PARAM:
             stringValue = "NSEC3PARAM";
             break;
+
         case RecordType::HIP:
             stringValue = "HIP";
             break;
+
         case RecordType::SPF:
             stringValue = "SPF";
             break;
+
         case RecordType::TKEY:
             stringValue = "TKEY";
             break;
+
         case RecordType::TSIG:
             stringValue = "TSIG";
             break;
+
         case RecordType::TA:
             stringValue = "TA";
             break;
+
         case RecordType::DLV:
             stringValue = "DLV";
             break;
+
         default:
             stringValue = "[UNKNOWN]";
             break;
@@ -881,6 +1295,7 @@ void DnsMessage::printQClass(std::ostream &stream, const std::string &name, uint
         case ClassType::IN:
             stringValue = "IN";
             break;
+
         default:
             stringValue = "[UNKNOWN]";
             break;
@@ -1086,7 +1501,7 @@ void DnsMessage::printMessage(std::ostream &stream, bool isCompact) const {
     }
 }
 
-auto DnsMessage::validateRrSigSignature(RecordType recordType, uint16_t rrsigAfterName, const DnsMessage &dnsKeyMessage) const -> SignatureValidationResult {
+auto DnsMessage::validateRrSigSignature(SectionType sectionType, RecordType recordType, uint16_t rrsigStart, uint16_t rrsigAfterName, const DnsMessage &dnsKeyMessage) const -> SignatureValidationResult {
     auto *rrsigHeader = getRrsigHeader(rrsigAfterName);
 
     RecordParser dnsKeyParser(dnsKeyMessage);
@@ -1128,7 +1543,7 @@ auto DnsMessage::validateRrSigSignature(RecordType recordType, uint16_t rrsigAft
             continue;
         }
 
-        syslog(LOG_DEBUG, "DNSKEY and RRSIG match, keytag: %u, algo: %u", keyTag, dnsKeyHeader->algorithm);
+        syslog(LOG_DEBUG, "DNSKEY and RRSIG match, keytag: %u, algo: %u, type: %u", keyTag, dnsKeyHeader->algorithm, static_cast<uint16_t>(recordType));
 
         uint8_t* signatureStart = &dnsKeyHeader->algorithm + 1U;
 
@@ -1166,20 +1581,20 @@ auto DnsMessage::validateRrSigSignature(RecordType recordType, uint16_t rrsigAft
                 OSSL_PARAM_END
             };
 
-    #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
             std::reverse(&signatureStart[1U + expLength], &signatureStart[1U + expLength + modulusLength]);
             std::reverse(&signatureStart[1U], &signatureStart[1U + expLength]);
-    #endif
+#endif
 
             /** When signing DNSKEYs the unreversed key is needed for signature generation */
             EVP_PKEY* raw_pkey = nullptr;
             result = EVP_PKEY_fromdata(keyContext.get(), &raw_pkey, EVP_PKEY_PUBLIC_KEY, params);
             pkey.reset(raw_pkey);
 
-    #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
             std::reverse(&signatureStart[1U + expLength], &signatureStart[1U + expLength + modulusLength]);
             std::reverse(&signatureStart[1U], &signatureStart[1U + expLength]);
-    #endif
+#endif
         } else if (dnsKeyHeader->algorithm == static_cast<uint8_t>(KeyType::ECDSA_SHA256)) {
             unsigned char octet_string[65U];
             octet_string[0U] = 0x04U;
@@ -1238,7 +1653,7 @@ auto DnsMessage::validateRrSigSignature(RecordType recordType, uint16_t rrsigAft
 
         const uint16_t signerNameLength = signerNameEnd - rrsigAfterName - DnsMessage::LEN_RRSIG_FIXED;
 
-        auto bufferPosition = generateSignature(signatureBuffer.get(), rrsigAfterName, recordType);
+        auto bufferPosition = generateSignature(signatureBuffer.get(), rrsigStart, rrsigAfterName, sectionType, recordType);
 
         std::array<unsigned char, SHA256_DIGEST_LENGTH> hash{};
 

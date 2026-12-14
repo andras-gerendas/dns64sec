@@ -13,6 +13,8 @@
 
 #include "Configuration.h"
 #include "DnsMessage.h"
+#include "EpollHandler.h"
+#include "Task.h"
 
 #include <array>
 #include <cerrno>
@@ -27,6 +29,9 @@
 
 Queue::Queue(const Configuration &configuration) : configuration(configuration) {
 }
+
+/** Needed to be able to forward declare Task */
+Queue::~Queue() = default;
 
 void Queue::init() {
     is_running = true;
@@ -112,6 +117,34 @@ void Queue::init() {
     queue_init_condition.notify_all();
 }
 
+void Queue::halt() {
+    std::unique_lock<std::mutex> lock{running_mutex};
+    is_running = false;
+    all_receivers_inited = true;
+    availability_condition.notify_all();
+    lock.unlock();
+    std::unique_lock<std::mutex> initLock{queue_init_mutex};
+    is_queue_init_complete = true;
+    queue_init_condition.notify_all();
+    initLock.unlock();
+
+    for (uint32_t i = 0; i < thread_count; i++) {
+        threads[i].join();
+    }
+
+    all_receivers_inited = false;
+    is_queue_init_complete = false;
+    receivers_inited = 0U;
+
+    for (uint32_t i = 0; i < receive_count; i++) {
+        close(signalPipes[i][0]);
+        close(signalPipes[i][1]);
+
+        task_queues[i] = std::queue<std::unique_ptr<Task>>();
+        task_counters[i] = 0;
+    }
+}
+
 void Queue::bind_to_processor(std::thread *thread, uint16_t processor) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -125,8 +158,9 @@ void Queue::bind_to_processor(std::thread *thread, uint16_t processor) {
     }
 }
 
-auto Queue::bind_to_socket(uint16_t port, uint16_t processor) -> int {
-    const int server_socket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+auto Queue::bind_to_socket(uint16_t port, uint16_t processor, SocketProtocol protocol) -> int {
+    const int server_socket = socket(AF_INET6, protocol == SocketProtocol::UDP ? SOCK_DGRAM : SOCK_STREAM,
+                                     protocol == SocketProtocol::UDP ? IPPROTO_UDP : IPPROTO_TCP);
 
     if (-1 == server_socket) {
         syslog(LOG_ERR, "Couldn't create socket on processor %u", processor);
@@ -160,6 +194,13 @@ auto Queue::bind_to_socket(uint16_t port, uint16_t processor) -> int {
     if (bind(server_socket, reinterpret_cast<struct sockaddr *>(&server_address), sizeof(sockaddr_in6)) == -1) {
         syslog(LOG_ERR, "Couldn't bind to socket on processor %u: %s", processor, strerror(errno));
         return -1;
+    }
+
+    if (protocol == SocketProtocol::TCP) {
+        if (listen(server_socket, SOMAXCONN) == -1) {
+            syslog(LOG_ERR, "Couldn't listen to socket on processor %u: %s", processor, strerror(errno));
+            return -1;
+        }
     }
 
     syslog(LOG_INFO, "Started listening on port %u with processor %u", port, processor);
@@ -208,10 +249,19 @@ void Queue::receiver_executor(uint16_t processor, uint16_t thread_id) {
         availability_condition.notify_all();
     }
 
-    const int socket = bind_to_socket(configuration.getPort(), processor);
+    const int udp_socket = bind_to_socket(configuration.getPort(), processor, SocketProtocol::UDP);
 
-    if (socket == -1) {
+    if (udp_socket == -1) {
         is_running = false;
+
+        return;
+    }
+
+    const int tcp_socket = bind_to_socket(configuration.getPort(), processor, SocketProtocol::TCP);
+
+    if (tcp_socket == -1) {
+        is_running = false;
+
         return;
     }
 
@@ -225,38 +275,120 @@ void Queue::receiver_executor(uint16_t processor, uint16_t thread_id) {
 
     const bool isDiagTimerUsed = configuration.isDiagTimerUsed();
 
+    const int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+
+    struct epoll_event event {};
+    std::array<struct epoll_event, TASKS_ADDED_AT_ONCE> events{};
+
+    event.events = EPOLLIN;
+    event.data.fd = udp_socket;
+
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, udp_socket, &event) == -1) {
+        is_running = false;
+        syslog(LOG_ERR, "Could not add udp socket to epoll_ctl: %s", strerror(errno));
+        return;
+    }
+
+    event.events = EPOLLIN;
+    event.data.fd = tcp_socket;
+
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, tcp_socket, &event) == -1) {
+        is_running = false;
+        syslog(LOG_ERR, "Could not add tcp socket to epoll_ctl: %s", strerror(errno));
+        return;
+    }
+
     while (is_running) {
-        while (is_running) {
-            if (localQueue.size() >= TASKS_ADDED_AT_ONCE) {
-                break;
-            }
+        const int nfds = epoll_wait(epoll_fd, events.begin(), TASKS_ADDED_AT_ONCE, EPOLL_TIMEOUT);
 
-            sender_length = sizeof(sockaddr_in6);
+        if (nfds == -1) {
+            is_running = false;
+            syslog(LOG_ERR, "Could not execute epoll_wait on processor %u", processor);
+            return;
+        }
 
-            /* TODO: Non-blocking, busy-wait? */
-            receive_length = recvfrom(socket, buffer.get(), configuration.getUdpPayloadSize(), 0, reinterpret_cast<struct sockaddr *>(&sender),
-                                      &sender_length);
+        sender_length = sizeof(sockaddr_in6);
 
-            if (0 < receive_length) {
-                /* As the DNS header is 12 bytes, everything below and erronous packets can be dropped */
-                if (DnsMessage::DNS_HEADER_LENGTH > receive_length) {
-                    syslog(LOG_DEBUG, "Ignoring frame on processor %u", processor);
+        for (int current = 0; current < nfds; ++current) {
+            const int eventfd = events[current].data.fd;
+
+            if (eventfd == udp_socket) {
+                /* TODO: Non-blocking, busy-wait? */
+                receive_length = recvfrom(udp_socket, buffer.get(), configuration.getUdpPayloadSize(), 0, reinterpret_cast<struct sockaddr *>(&sender),
+                                          &sender_length);
+
+                if (0 < receive_length) {
+                    /* As the DNS header is 12 bytes, everything below and erronous packets can be dropped */
+                    if (DnsMessage::DNS_HEADER_LENGTH > receive_length) {
+                        syslog(LOG_DEBUG, "Ignoring frame on processor %u", processor);
+                        continue;
+                    }
+
+                    if (Configuration::LogLevel::DEBUG == configuration.getLogLevel()) {
+                        syslog(LOG_DEBUG, "Received a frame on processor %u from port %u", processor, ntohs(sender.sin6_port));
+                    }
+
+                    localQueue.emplace(new Task{configuration, udp_socket, SocketProtocol::UDP, std::move(buffer), sender_length, sender, receive_length});
+
+                    /* Avoiding an allocation if timeout occurs during receive */
+                    buffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
+                }
+            } else if (eventfd == tcp_socket) {
+                int accepted_socket = accept4(tcp_socket, reinterpret_cast<struct sockaddr *>(&sender), &sender_length, SOCK_NONBLOCK);
+
+                if (accepted_socket == -1) {
+                    syslog(LOG_DEBUG, "Failed to accept incoming socket");
                     continue;
                 }
 
-                if (Configuration::LogLevel::DEBUG == configuration.getLogLevel()) {
-                    syslog(LOG_DEBUG, "Received a frame on processor %u from port %u", processor, ntohs(sender.sin6_port));
+                event.events = EPOLLIN;
+                event.data.fd = accepted_socket;
+
+                if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, accepted_socket, &event) == -1) {
+                    is_running = false;
+                    syslog(LOG_ERR, "Could not add accepted socket to epoll_ctl: %s", strerror(errno));
+                    return;
                 }
 
-                localQueue.emplace(new Task{configuration, socket, std::move(buffer), sender_length, sender, receive_length});
-
-                /* Avoiding an allocation if timeout occurs during receive */
-                buffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
+                syslog(LOG_DEBUG, "Added a new socket identifier to the epoll queue: %d", event.data.fd);
             } else {
-                if (!localQueue.empty()) {
-                    break;
+                uint16_t length{};
+
+                int result = recv(eventfd, reinterpret_cast<uint8_t *>(&length), 2, 0);
+
+                if (result < 2) {
+                    continue;
+                }
+
+                length = ntohs(length);
+
+                if (length < DnsMessage::DNS_HEADER_LENGTH || length > configuration.getUdpPayloadSize()) {
+                    continue;
+                }
+
+                receive_length = recv(eventfd, buffer.get(), length, 0);
+
+                if (0 < receive_length) {
+                    /* As the DNS header is 12 bytes, everything below and erronous packets can be dropped */
+                    if (DnsMessage::DNS_HEADER_LENGTH > receive_length) {
+                        syslog(LOG_DEBUG, "Ignoring frame on processor %u", processor);
+                        continue;
+                    }
+
+                    if (Configuration::LogLevel::DEBUG == configuration.getLogLevel()) {
+                        syslog(LOG_DEBUG, "Received a frame on processor %u from port %u", processor, ntohs(sender.sin6_port));
+                    }
+
+                    localQueue.emplace(new Task{configuration, eventfd, SocketProtocol::TCP, std::move(buffer), sender_length, sender, receive_length});
+
+                    /* Avoiding an allocation if timeout occurs during receive */
+                    buffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
                 }
             }
+        }
+
+        if (localQueue.empty()) {
+            continue;
         }
 
         queue_mutexes[thread_id]->lock();
@@ -289,7 +421,8 @@ void Queue::receiver_executor(uint16_t processor, uint16_t thread_id) {
         queue_mutexes[thread_id]->unlock();
     }
 
-    close(socket);
+    close(tcp_socket);
+    close(udp_socket);
 
     if (isDiagTimerUsed) {
         syslog(LOG_ERR, "Received tasks on processor %u: %u (total: %u)", processor, local_receive_count, receive_count);
@@ -315,27 +448,22 @@ void Queue::worker_executor(uint16_t processor) {
     }
 
     std::list<std::unique_ptr<Task> > initialTasks;
-    std::map<int, std::unique_ptr<Task> > resolverTasks;
-    std::map<int, int> subTasks;
 
-    const int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    EpollHandler handler;
 
-    struct epoll_event event {};
-    std::array<struct epoll_event, EPOLL_MAX_EVENTS> events{};
-
-    if (epoll_fd == -1) {
+    if (!handler.init()) {
         is_running = false;
         syslog(LOG_ERR, "Failed to create epoll file descriptor");
         return;
     }
 
-    int diag_timer_fd{-1};
+    SocketContext diag_timer_fd;
     uint64_t exp{0};
 
     if (configuration.isDiagTimerUsed()) {
-        diag_timer_fd = timerfd_create(CLOCK_MONOTONIC, 0);
+        diag_timer_fd.fd = timerfd_create(CLOCK_MONOTONIC, 0);
 
-        if (-1 == diag_timer_fd) {
+        if (-1 == diag_timer_fd.fd) {
             syslog(LOG_ERR, "Could not create diagnostic timer");
             is_running = false;
             return;
@@ -355,32 +483,28 @@ void Queue::worker_executor(uint16_t processor) {
 
         new_value.it_interval.tv_nsec = 0;
 
-        if (-1 == timerfd_settime(diag_timer_fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
+        if (-1 == timerfd_settime(diag_timer_fd.fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
             syslog(LOG_DEBUG, "Could not reset timer: %s", strerror(errno));
         }
 
-        event.events = EPOLLIN;
-        event.data.fd = diag_timer_fd;
-
-        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, diag_timer_fd, &event) == -1) {
+        if (!handler.addSocket(&diag_timer_fd)) {
             is_running = false;
             syslog(LOG_ERR, "Could not add diag timer to epoll_ctl: %s", strerror(errno));
             return;
         }
     }
 
-    const int central_timer_fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    SocketContext central_timer_fd;
 
-    if (-1 == central_timer_fd) {
+    central_timer_fd.fd = timerfd_create(CLOCK_MONOTONIC, 0);
+
+    if (-1 == central_timer_fd.fd) {
         syslog(LOG_ERR, "Could not create central timer");
         is_running = false;
         return;
     }
 
-    event.events = EPOLLIN;
-    event.data.fd = central_timer_fd;
-
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, central_timer_fd, &event) == -1) {
+    if (!handler.addSocket(&central_timer_fd)) {
         is_running = false;
         syslog(LOG_ERR, "Could not add central timer to epoll_ctl: %s", strerror(errno));
         return;
@@ -390,11 +514,14 @@ void Queue::worker_executor(uint16_t processor) {
 
     lock.unlock();
 
-    for (uint32_t i = 0; i < receiver_count; i++) {
-        event.events = EPOLLIN;
-        event.data.fd = signalPipes[i][0];
+    std::vector<std::array<SocketContext, 2> > signalPipeContexts;
 
-        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, signalPipes[i][0], &event) == -1) {
+    for (auto &pipe : signalPipes) {
+        signalPipeContexts.push_back({pipe[0], pipe[1]});
+    }
+
+    for (uint32_t i = 0; i < receiver_count; i++) {
+        if (!handler.addSocket(&signalPipeContexts[i][0])) {
             is_running = false;
             syslog(LOG_ERR, "Could not add pipe to epoll_ctl: %s", strerror(errno));
             return;
@@ -428,9 +555,10 @@ void Queue::worker_executor(uint16_t processor) {
     uint16_t burstLimiter = 0;
     const bool isDiagTimerUsed = configuration.isDiagTimerUsed();
     uint16_t currentReceiver = 0;
+    uint64_t countOfTasks;
 
     while (is_running) {
-        const int nfds = epoll_wait(epoll_fd, events.begin(), EPOLL_MAX_EVENTS, EPOLL_TIMEOUT);
+        const int nfds = handler.wait(EPOLL_TIMEOUT);
 
         if (nfds == -1) {
             is_running = false;
@@ -443,8 +571,8 @@ void Queue::worker_executor(uint16_t processor) {
                 maxNfds = nfds;
             }
 
-            if (resolverTasks.size() > maxResolverTaskSize) {
-                maxResolverTaskSize = resolverTasks.size();
+            if (countOfTasks > maxResolverTaskSize) {
+                maxResolverTaskSize = countOfTasks;
             }
         }
 
@@ -455,26 +583,27 @@ void Queue::worker_executor(uint16_t processor) {
         isTimeoutOccuring = false;
 
         for (int current = 0; current < nfds; ++current) {
-            const int eventfd = events[current].data.fd;
+            auto event = handler.getEvent(current);
+            const auto eventContext = handler.getEventContext(current);
 
-            if (-1 == eventfd) {
+            if (-1 == eventContext->fd) {
                 continue;
             }
 
-            if (diag_timer_fd != eventfd) {
-                syslog(LOG_DEBUG, "Event triggered: %d on processor %u", eventfd, processor);
+            if (diag_timer_fd.fd != eventContext->fd) {
+                syslog(LOG_DEBUG, "Event triggered: %d (%u) on processor %u", eventContext->fd, event->events, processor);
             }
 
             if (isDiagTimerUsed) {
-                if (diag_timer_fd == eventfd) {
-                    if (-1 == read(diag_timer_fd, &exp, sizeof(uint64_t))) {
+                if (diag_timer_fd.fd == eventContext->fd) {
+                    if (-1 == read(diag_timer_fd.fd, &exp, sizeof(uint64_t))) {
                         syslog(LOG_ERR, "Could not read from the diagnostic timer");
                     }
 
                     const std::lock_guard<std::mutex> lock{running_mutex};
 
                     if (maxNfds > 1) {
-                        syslog(LOG_ERR, "Diag timer (%02u): maxnfds: %d, proc: %u, inittmo: %u, eventtmo: %u, tmo: %u, pend: %u, init: %lu, res: %lu, maxinit: %u, maxres: %u", processor, maxNfds, processedCount, initTimeoutCount, eventTimeoutCount, timeoutCount, receive_count - processedCount, initialTasks.size(), resolverTasks.size(), maxInitialTaskSize, maxResolverTaskSize);
+                        syslog(LOG_ERR, "Diag timer (%02u): maxnfds: %d, proc: %u, inittmo: %u, eventtmo: %u, tmo: %u, pend: %u, init: %lu, res: %lu, maxinit: %u, maxres: %u", processor, maxNfds, processedCount, initTimeoutCount, eventTimeoutCount, timeoutCount, receive_count - processedCount, initialTasks.size(), countOfTasks, maxInitialTaskSize, maxResolverTaskSize);
                     }
 
                     processedCount = 0;
@@ -489,13 +618,13 @@ void Queue::worker_executor(uint16_t processor) {
                 }
             }
 
-            if (central_timer_fd == eventfd) {
+            if (central_timer_fd.fd == eventContext->fd) {
                 isTimeoutOccuring = true;
                 continue;
             }
 
             for (uint32_t i = 0; i < receiver_count; i++) {
-                if (signalPipes[i][0] == eventfd) {
+                if (signalPipes[i][0] == eventContext->fd) {
                     isDataInPipes[i] = true;
                     atLeastOnePipeActive = true;
                     pipeActivatedInThisCycle = true;
@@ -508,33 +637,29 @@ void Queue::worker_executor(uint16_t processor) {
                 continue;
             }
 
-            auto taskIterator = resolverTasks.find(eventfd);
+            auto task = eventContext->task;
 
-            if (taskIterator == resolverTasks.end()) {
-                auto subTaskIterator = subTasks.find(eventfd);
+            if (task != nullptr) {
+                if (event->events & (EPOLLHUP | EPOLLERR)) {
+                    syslog(LOG_DEBUG, "EPOLLHUP or EPOLLERR received");
 
-                if (subTaskIterator != subTasks.end()) {
-                    taskIterator = resolverTasks.find(subTasks[eventfd]);
-                }
-            }
-
-            if (taskIterator != resolverTasks.end()) {
-                auto &task = taskIterator->second;
-
-                task->handleStateWrapper();
-
-                if (task->getDnssecState() == DnssecState::PREPARE_DS) {
-                    event.events = EPOLLIN;
-                    event.data.fd = task->getDelegationSocket();
-
-                    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, task->getDelegationSocket(), &event) == -1) {
-                        is_running = false;
-                        syslog(LOG_ERR, "Could not add socket to epoll_ctl: %s", strerror(errno));
-                        return;
+                    if (eventContext->is_primary) {
+                        task->invalidateTimer();
+                        countOfTasks--;
+                        task->removeSockets();
+                        handler.removeSocket(task->getReceiverContext());
+                    } else {
+                        /** TODO: This is a secondary socket, handling should depend on state */
+                        task->invalidateTimer();
+                        countOfTasks--;
+                        task->removeSockets();
+                        handler.removeSocket(task->getReceiverContext());
                     }
 
-                    subTasks[task->getDelegationSocket()] = task->getSocket();
+                    continue;
                 }
+
+                task->handleStateWrapper();
 
                 if (TaskState::FINISHED == task->getState()) {
                     /* TODO: The initial tasks can be iterated here to handle a createSocket if socket exhaustion is a problem */
@@ -543,14 +668,16 @@ void Queue::worker_executor(uint16_t processor) {
                     }
 
                     task->invalidateTimer();
-                    resolverTasks.erase(task->getSocket());
+                    countOfTasks--;
+                    task->removeSockets();
+                    handler.removeSocket(task->getReceiverContext());
                 }
             } else {
                 setlogmask (LOG_UPTO (LOG_DEBUG));
-                syslog(LOG_ERR, "Stray socket (proc %u, no %d from %d): %d", processor, current + 1, nfds, eventfd);
+                syslog(LOG_ERR, "Stray socket (proc %u, no %d from %d): %d", processor, current + 1, nfds, eventContext->fd);
 
                 for (int sub_current = 0; sub_current < nfds; ++sub_current) {
-                    syslog(LOG_ERR, "events: %d", events[sub_current].data.fd);
+                    syslog(LOG_ERR, "events: %d", handler.getEventContext(sub_current)->fd);
                 }
 
                 is_running = false;
@@ -558,7 +685,7 @@ void Queue::worker_executor(uint16_t processor) {
             }
         }
 
-        if (atLeastOnePipeActive && initialTasks.size() + resolverTasks.size() < workerLimit) {
+        if (atLeastOnePipeActive && initialTasks.size() + countOfTasks < workerLimit) {
             bool avoidsBurst = true;
 
             if (!isDataInPipes[currentReceiver]) {
@@ -578,7 +705,7 @@ void Queue::worker_executor(uint16_t processor) {
             }
 
             if (avoidsBurst) {
-                const rlim_t effectiveLimit = workerLimit - (initialTasks.size() + resolverTasks.size());
+                const rlim_t effectiveLimit = workerLimit - (initialTasks.size() + countOfTasks);
                 rlim_t removedTasks = TASKS_REMOVED_AT_ONCE;
 
                 const std::lock_guard<std::mutex> lock{*queue_mutexes[currentReceiver]};
@@ -618,7 +745,7 @@ void Queue::worker_executor(uint16_t processor) {
 
         if (isTimeoutOccuring) {
             /* TODO: Multiple reads at once */
-            if (-1 == read(central_timer_fd, &exp, sizeof(uint64_t))) {
+            if (-1 == read(central_timer_fd.fd, &exp, sizeof(uint64_t))) {
                 syslog(LOG_ERR, "Could not read from the central timer");
             }
 
@@ -636,11 +763,11 @@ void Queue::worker_executor(uint16_t processor) {
                     continue;
                 }
 
-                const int taskSocket = taskPointer->getSocket();
-
                 if (TaskState::FINISHED == taskPointer->getState()) {
                     if (0 == taskPointer->getRemainingTimeouts()) {
-                        resolverTasks.erase(taskSocket);
+                        countOfTasks--;
+                        taskPointer->removeSockets();
+                        handler.removeSocket(taskPointer->getReceiverContext());
                     }
 
                     timerQueue.pop();
@@ -648,48 +775,48 @@ void Queue::worker_executor(uint16_t processor) {
                     continue;
                 }
 
-                auto taskIterator = resolverTasks.find(taskSocket);
+                bool isTaskInQueue = handler.isTaskInQueue(taskPointer);
 
-                if (taskIterator != resolverTasks.end()) {
+                if (isTaskInQueue) {
                     if (wasTaskProcessed) {
                         break;
                     }
 
                     if (configuration.getAttempts() > 1 || configuration.getExternalResolvers().size() > 1) {
-                        auto &task = taskIterator->second;
-
-                        if (TaskState::RECEIVE_PACKET == task->getState()) {
+                        if (TaskState::RECEIVE_PACKET == taskPointer->getState()) {
                             if (isDiagTimerUsed) {
                                 timeoutCount++;
                             }
 
                             syslog(LOG_DEBUG, "Timeout occured when listening for response");
-                            task->setState(TaskState::NEXT_RESOLVER);
-                            task->setTimerArmState(false);
+                            taskPointer->setState(TaskState::NEXT_RESOLVER);
+                            taskPointer->setTimerArmState(false);
 
-                            if (!task->resetElapsedTime()) {
+                            if (!taskPointer->resetElapsedTime()) {
                                 is_running = false;
                                 return;
                             }
 
-                            initialTasks.push_back(std::move(task));
-                        } else if (TaskState::SEND_PACKET == task->getState()) {
+                            taskPointer->removeSockets();
+                            initialTasks.push_back(std::move(handler.getTaskObject(taskPointer)));
+                        } else if (TaskState::SEND_PACKET == taskPointer->getState()) {
                             if (isDiagTimerUsed) {
                                 timeoutCount++;
                             }
 
-                            syslog(LOG_DEBUG, "Timeout occured when sending to %s", task->getCurrentQr() == DnsMessage::QrType::REQUEST ? "resolver" : "client");
+                            syslog(LOG_DEBUG, "Timeout occured when sending to %s", taskPointer->getCurrentQr() == DnsMessage::QrType::REQUEST ? "resolver" : "client");
 
-                            if (DnsMessage::QrType::REQUEST == task->getCurrentQr()) {
-                                task->setState(TaskState::NEXT_RESOLVER);
-                                task->setTimerArmState(false);
+                            if (DnsMessage::QrType::REQUEST == taskPointer->getCurrentQr()) {
+                                taskPointer->setState(TaskState::NEXT_RESOLVER);
+                                taskPointer->setTimerArmState(false);
 
-                                if (!task->resetElapsedTime()) {
+                                if (!taskPointer->resetElapsedTime()) {
                                     is_running = false;
                                     return;
                                 }
 
-                                initialTasks.push_back(std::move(task));
+                                taskPointer->removeSockets();
+                                initialTasks.push_back(std::move(handler.getTaskObject(taskPointer)));
                             }
                         }
                     }
@@ -700,7 +827,9 @@ void Queue::worker_executor(uint16_t processor) {
 
                     taskPointer->invalidateTimer();
 
-                    resolverTasks.erase(taskSocket);
+                    countOfTasks--;
+                    taskPointer->removeSockets();
+                    handler.removeSocket(taskPointer->getReceiverContext());
                     timerQueue.pop();
 
                     continue;
@@ -728,7 +857,7 @@ void Queue::worker_executor(uint16_t processor) {
                 new_value.it_value.tv_sec = secs.time_since_epoch().count();
                 new_value.it_value.tv_nsec = nanosecs.count();
 
-                if (-1 == timerfd_settime(central_timer_fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
+                if (-1 == timerfd_settime(central_timer_fd.fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
                     syslog(LOG_DEBUG, "Could not reset timer: %s", strerror(errno));
                     is_running = false;
                     return;
@@ -763,11 +892,9 @@ void Queue::worker_executor(uint16_t processor) {
             }
 
             if (-1 != task->getSocket()) {
-                struct epoll_event event {};
-
                 if (!task->getTimerArmState()) {
                     task->setTimerQueue(&timerQueue);
-                    task->setCentralSocket(central_timer_fd);
+                    task->setCentralSocket(central_timer_fd.fd);
 
                     if (timerQueue.empty()) {
                         auto resultTime = task->getStartTime() + std::chrono::milliseconds(configuration.getTimeout());
@@ -779,7 +906,7 @@ void Queue::worker_executor(uint16_t processor) {
                         new_value.it_value.tv_sec = secs.time_since_epoch().count();
                         new_value.it_value.tv_nsec = nanosecs.count();
 
-                        if (-1 == timerfd_settime(central_timer_fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
+                        if (-1 == timerfd_settime(central_timer_fd.fd, TFD_TIMER_ABSTIME, &new_value, nullptr)) {
                             syslog(LOG_DEBUG, "Could not reset timer: %s", strerror(errno));
                             is_running = false;
                             return;
@@ -796,28 +923,18 @@ void Queue::worker_executor(uint16_t processor) {
                     timerQueue.emplace(timerGuard);
                 }
 
-                event.events = EPOLLIN;
-                event.data.fd = task->getSocket();
-
-                if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, task->getSocket(), &event) == -1) {
+                if (!handler.addTask(std::move(task))) {
                     is_running = false;
-                    syslog(LOG_ERR, "Could not add socket to epoll_ctl: %s", strerror(errno));
                     return;
                 }
 
-                syslog(LOG_DEBUG, "Added a new socket identifier to the epoll queue: %d", event.data.fd);
-
-                resolverTasks[task->getSocket()] = std::move(task);
+                countOfTasks++;
                 initialTasks.erase(iter++);
                 continue;
             }
 
             ++iter;
         }
-    }
-
-    if (0 != close(epoll_fd)) {
-        syslog(LOG_ERR, "Failed to close epoll file descriptor");
     }
 
     syslog(LOG_INFO, "Worker thread stopped on processor %u", processor);

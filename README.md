@@ -136,6 +136,12 @@ timeout: 1000
 - Default value: 512
 - Type: 16-bit unsigned integer
 
+### tcp_payload_size
+
+- Meaning: The size of the buffer in bytes used to send and receive DNS requests when using TCP sockets. The value of the option must be at least 512.
+- Default value: 512
+- Type: 16-bit unsigned integer
+
 ### use_diag_timer
 
 - Meaning: Whether to activate the diagnostic timer, which prints diagnostic information to syslog every ```diag_timer_interval``` seconds for troubleshooting.

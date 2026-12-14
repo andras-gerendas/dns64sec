@@ -12,7 +12,7 @@
 #ifndef DNS64SEC_QUEUE_H
 #define DNS64SEC_QUEUE_H
 
-#include "Task.h"
+#include "SocketProtocol.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,8 +23,10 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <unistd.h>
 
 class Configuration;
+class Task;
 
 class Queue {
         /**
@@ -32,12 +34,6 @@ class Queue {
          *
          */
         static constexpr uint16_t BURST_LIMIT = 5U;
-
-        /**
-         * @brief The amount of events to wait before iterating through them (or timeout)
-         *
-         */
-        static constexpr uint16_t EPOLL_MAX_EVENTS = 1000U;
 
         /**
          * @brief The amount of time to wait before iterating through the events (or max_events)
@@ -202,9 +198,10 @@ class Queue {
          *
          * @param port The socket to listen on
          * @param processor The processor where the binding happens (used for troubleshooting)
+         * @param protocol The transport protocol to use
          * @return int The socket file descriptor, or -1 on error
          */
-        static auto bind_to_socket(uint16_t port, uint16_t processor) -> int;
+        static auto bind_to_socket(uint16_t port, uint16_t processor, SocketProtocol protocol) -> int;
 
         /**
          * @brief The thread function of a receiver thread
@@ -238,33 +235,9 @@ class Queue {
          * @brief Stops the receiver and worker threads and restores the queue to the initial position (just in case a configuration reload happens)
          *
          */
-        void halt() {
-            std::unique_lock<std::mutex> lock{running_mutex};
-            is_running = false;
-            all_receivers_inited = true;
-            availability_condition.notify_all();
-            lock.unlock();
-            std::unique_lock<std::mutex> initLock{queue_init_mutex};
-            is_queue_init_complete = true;
-            queue_init_condition.notify_all();
-            initLock.unlock();
+        void halt();
 
-            for (uint32_t i = 0; i < thread_count; i++) {
-                threads[i].join();
-            }
-
-            all_receivers_inited = false;
-            is_queue_init_complete = false;
-            receivers_inited = 0U;
-
-            for (uint32_t i = 0; i < receive_count; i++) {
-                close(signalPipes[i][0]);
-                close(signalPipes[i][1]);
-
-                task_queues[i] = std::queue<std::unique_ptr<Task>>();
-                task_counters[i] = 0;
-            }
-        }
+        ~Queue();
 };
 
 #endif // DNS64SEC_QUEUE_H

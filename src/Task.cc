@@ -23,11 +23,15 @@
 #include <openssl/param_build.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/uio.h>
 #include <syslog.h>
 
-auto Task::createSocket(const sockaddr_storage &address, int *socket_descriptor) -> SocketCreationResult {
-    const int descriptor = socket(address.ss_family, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_UDP);
+auto Task::createSocket(const sockaddr_storage &address, SocketContext *socket_context, SocketProtocol protocol) -> SocketCreationResult {
+    const int descriptor = socket(address.ss_family,
+                                  protocol == SocketProtocol::UDP ? (SOCK_DGRAM | SOCK_NONBLOCK) : (SOCK_STREAM | SOCK_NONBLOCK),
+                                  protocol == SocketProtocol::UDP ? IPPROTO_UDP : IPPROTO_TCP);
 
     if (-1 == descriptor) {
         return SocketCreationResult::CREATION_FAILURE;
@@ -55,9 +59,45 @@ auto Task::createSocket(const sockaddr_storage &address, int *socket_descriptor)
         return SocketCreationResult::SEND_TIMEOUT_FAILURE;
     }
 
-    *socket_descriptor = descriptor;
+    if (protocol == SocketProtocol::TCP) {
+        if (connect(descriptor, reinterpret_cast<const struct sockaddr *>(&address), sizeof(address)) < 0) {
+            if (errno != EINPROGRESS) {
+                if (descriptor > -1) {
+                    close(descriptor);
+                }
+
+                return SocketCreationResult::CONNECT_FAILURE;
+            }
+
+            if (errno == EINPROGRESS) {
+                socket_context->fd = descriptor;
+                socket_context->protocol = protocol;
+                socket_context->task = this;
+
+                return SocketCreationResult::CONNECT_PENDING;
+            }
+        }
+    }
+
+    socket_context->fd = descriptor;
+    socket_context->protocol = protocol;
+    socket_context->task = this;
 
     return SocketCreationResult::SUCCESS;
+}
+
+void Task::removeSockets() {
+    if (query_socket.fd > -1) {
+        if (handler != nullptr) {
+            handler->removeSocket(&query_socket);
+        }
+    }
+
+    if (delegation_socket.fd > -1) {
+        if (handler != nullptr) {
+            handler->removeSocket(&delegation_socket);
+        }
+    }
 }
 
 auto Task::handleNextResolverState() -> bool {
@@ -76,15 +116,7 @@ auto Task::handleNextResolverState() -> bool {
         nextState = TaskState::INITIAL;
         nextDnssecState = DnssecState::NON_DNSSEC;
 
-        if (query_socket > -1) {
-            close(query_socket);
-            query_socket = -1;
-        }
-
-        if (delegation_socket > -1) {
-            close(delegation_socket);
-            delegation_socket = -1;
-        }
+        removeSockets();
 
         if (!resetElapsedTime()) {
             syslog(LOG_ERR, "Could not reset timer");
@@ -112,15 +144,7 @@ auto Task::handleNextResolverState() -> bool {
     nextState = TaskState::INITIAL;
     nextDnssecState = DnssecState::NON_DNSSEC;
 
-    if (query_socket > -1) {
-        close(query_socket);
-        query_socket = -1;
-    }
-
-    if (delegation_socket > -1) {
-        close(delegation_socket);
-        delegation_socket = -1;
-    }
+    removeSockets();
 
     if (originalQueryType != DnsMessage::RecordType::NO_VALUE) {
         request_buffer.setQueryType(originalQueryType);
@@ -188,18 +212,54 @@ auto Task::handleInitialState() -> bool {
 }
 
 auto Task::handleCreateSocketState() -> bool {
-    auto result = createSocket(configuration.getExternalResolvers()[currentResolver], &query_socket);
+    bool isFirstSocket = true;
+
+    if (handler != nullptr && query_socket.fd != -1) {
+        handler->removeSocket(&query_socket);
+        isFirstSocket = false;
+    }
+
+    auto result = createSocket(configuration.getExternalResolvers()[currentResolver], &query_socket, query_socket.protocol);
 
     switch (result) {
         case SocketCreationResult::RECEIVE_TIMEOUT_FAILURE:
             syslog(LOG_ERR, "Couldn't set query socket option for receive timeout %s", strerror(errno));
             return true;
-        
+
         case SocketCreationResult::SEND_TIMEOUT_FAILURE:
             syslog(LOG_ERR, "Couldn't set query socket option for send timeout %s", strerror(errno));
             return true;
-        
+
+        case SocketCreationResult::CONNECT_FAILURE:
+            syslog(LOG_ERR, "Couldn't connect socket %s", strerror(errno));
+            return true;
+
+        case SocketCreationResult::CONNECT_PENDING:
+            if (handler != nullptr && !isFirstSocket) {
+                handler->addSocket(&query_socket);
+
+                syslog(LOG_DEBUG, "Added a new (pending) query socket identifier to the epoll queue: %d", query_socket.fd);
+
+                if (!handler->setEvents(&query_socket, EPOLLIN | EPOLLOUT)) {
+                    syslog(LOG_INFO, "Couldn't create socket: event set failure");
+                    return true;
+                }
+            }
+
+            state = TaskState::CREATE_SOCKET_RESULT;
+            currentBuffer = BufferType::REQUEST_BUFFER;
+            currentQr = DnsMessage::QrType::REQUEST;
+            nextState = TaskState::PREPARE_FIRST_FORWARD;
+
+            return true;
+
         case SocketCreationResult::SUCCESS:
+            if (handler != nullptr && !isFirstSocket) {
+                handler->addSocket(&query_socket);
+
+                syslog(LOG_DEBUG, "Added a new query socket identifier to the epoll queue: %d", query_socket.fd);
+            }
+
             state = TaskState::SEND_PACKET;
             currentBuffer = BufferType::REQUEST_BUFFER;
             currentQr = DnsMessage::QrType::REQUEST;
@@ -207,11 +267,41 @@ auto Task::handleCreateSocketState() -> bool {
 
             return false;
 
-        /** Defaulting to CREATION_FAILURE */                                        
+        /** Defaulting to CREATION_FAILURE */
         default:
             syslog(LOG_INFO, "Couldn't create socket");
             return true;
     }
+}
+
+auto Task::handleCreateSocketResultState() -> bool {
+    int connect_result = 0;
+    socklen_t result_length = sizeof(connect_result);
+
+    if (getsockopt(query_socket.fd, SOL_SOCKET, SO_ERROR, &connect_result, &result_length) < 0) {
+        syslog(LOG_INFO, "Couldn't check SO_ERROR option");
+        return true;
+    }
+
+    if (connect_result != 0) {
+        syslog(LOG_ERR, "Connection failed: %s", strerror(connect_result));
+        state = TaskState::NEXT_RESOLVER;
+        return false;
+    }
+
+    if (handler != nullptr) {
+        if (!handler->setEvents(&query_socket, EPOLLIN)) {
+            state = TaskState::NEXT_RESOLVER;
+            return false;
+        }
+    }
+
+    if (configuration.getTcpPayloadSize() > udpPayloadSize) {
+        answer_buffer.resize(configuration.getTcpPayloadSize());
+    }
+
+    state = TaskState::SEND_PACKET;
+    return false;
 }
 
 auto Task::handleSendPacketState() -> bool {
@@ -243,6 +333,10 @@ auto Task::handleSendPacketState() -> bool {
 
 auto Task::handleReceivePacketState() -> bool {
     if (!receivePacket(currentBuffer)) {
+        if (state == TaskState::NEXT_RESOLVER) {
+            return false;
+        }
+
         return true;
     }
 
@@ -264,7 +358,7 @@ auto Task::handleFirstAnswerState() -> bool {
         state = TaskState::RECEIVE_PACKET;
         currentBuffer = BufferType::ANSWER_BUFFER;
         nextState = TaskState::FIRST_ANSWER;
-        return false;
+        return true;
     }
 
     auto [aaaaStart, aaaaAfterName] = DnsMessage::RecordParser(request_buffer).parseNext(DnsMessage::SectionType::QUESTION, DnsMessage::RecordType::AAAA);
@@ -276,7 +370,7 @@ auto Task::handleFirstAnswerState() -> bool {
         state = TaskState::RECEIVE_PACKET;
         currentBuffer = BufferType::ANSWER_BUFFER;
         nextState = TaskState::FIRST_ANSWER;
-        return false;
+        return true;
     }
 
     if (!hasAaaaIn || answer_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::AAAA)) {
@@ -316,7 +410,7 @@ auto Task::handleARequestSentState() -> bool {
         currentBuffer = BufferType::ANSWER_BUFFER;
         nextState = TaskState::A_REQUEST_SENT;
         syslog(LOG_WARNING, "Received a query instead of a response");
-        return false;
+        return true;
     }
 
     if (!answer_buffer.validateQuestionSection(request_buffer)) {
@@ -324,7 +418,7 @@ auto Task::handleARequestSentState() -> bool {
         state = TaskState::RECEIVE_PACKET;
         currentBuffer = BufferType::ANSWER_BUFFER;
         nextState = TaskState::A_REQUEST_SENT;
-        return false;
+        return true;
     }
 
     if (answer_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::A)) {
@@ -396,7 +490,7 @@ auto Task::handleDnskeyRequestState() -> bool {
         currentBuffer = BufferType::ANSWER_BUFFER;
         dnssecState = DnssecState::NON_DNSSEC;
         nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
+        return true;
     }
 
     if (rrsigBuffer == BufferType::ANSWER_BUFFER && !answerMessage->validateQuestionSection(copy_buffer)) {
@@ -405,69 +499,441 @@ auto Task::handleDnskeyRequestState() -> bool {
         currentBuffer = BufferType::ANSWER_BUFFER;
         dnssecState = DnssecState::NON_DNSSEC;
         nextDnssecState = DnssecState::NON_DNSSEC;
+        return true;
+    }
+
+    auto *header = answerMessage->getHeader();
+
+    if (header->truncated) {
+        /** TODO: Once caching is done fetching should happen from upstream using TCP, then response sent */
+        if (receiver_socket.protocol == SocketProtocol::UDP) {
+            syslog(LOG_DEBUG, "Answer was truncated, client is UDP, sending back to client");
+            state = TaskState::SEND_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            currentQr = DnsMessage::QrType::RESPONSE;
+            nextState = TaskState::FINISHED;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+        } else if (receiver_socket.protocol == SocketProtocol::TCP) {
+            if (query_socket.protocol == SocketProtocol::TCP) {
+                syslog(LOG_DEBUG, "TCP answer was truncated, client is TCP, sending back to client");
+                state = TaskState::SEND_PACKET;
+                currentBuffer = BufferType::ANSWER_BUFFER;
+                currentQr = DnsMessage::QrType::RESPONSE;
+                nextState = TaskState::FINISHED;
+                dnssecState = DnssecState::NON_DNSSEC;
+                nextDnssecState = DnssecState::NON_DNSSEC;
+            } else {
+                syslog(LOG_DEBUG, "UDP answer was truncated, client is TCP, retrying with TCP");
+                query_socket.protocol = SocketProtocol::TCP;
+                state = TaskState::CREATE_SOCKET;
+                dnssecState = DnssecState::NON_DNSSEC;
+                nextDnssecState = DnssecState::NON_DNSSEC;
+            }
+        }
+
         return false;
     }
 
-    auto [rrsigStart, rrsigAfterName] = DnsMessage::RecordParser(*answerMessage).parseNext(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::RRSIG);
+    DnsMessage::RecordParser parser(*answerMessage);
 
-    if (0 == rrsigStart) {
-        syslog(LOG_DEBUG, "DNSSEC validation requested, but RRSIG not found");
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::ANSWER_BUFFER;
-        dnssecState = DnssecState::NON_DNSSEC;
-        nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
+    DnsMessage::ResponseCode responseCode = answerMessage->getResponseCode();
+    uint16_t answerCount = answerMessage->getAnswerCount();
+    bool validNsec3 = false;
+    const uint16_t queryLabelEndPosition = answerMessage->getNamePosition(DnsMessage::DNS_HEADER_LENGTH);
+    DnsMessage::RecordType queryRecordType = answerMessage->getRecordType(queryLabelEndPosition);
+    uint16_t nsecCount = 0;
+
+    if (rrsigBuffer == BufferType::ANSWER_BUFFER) {
+        if (responseCode == DnsMessage::ResponseCode::NOERROR && answerCount > 0) {
+            while (true) {
+                auto [rrsigStart, rrsigAfterName] = parser.parseNext(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::RRSIG);
+
+                if (0 == rrsigStart) {
+                    break;
+                }
+
+                auto *rrSigHeader = answerMessage->getRrsigHeader(rrsigAfterName);
+
+                if (rrSigHeader->rdata.getTypeCovered() == static_cast<uint16_t>(queryRecordType)) {
+                    if (rrSigHeader->rdata.labels == answerMessage->countLabels(DnsMessage::DNS_HEADER_LENGTH)) {
+                        validNsec3 = true;
+                    } else {
+                        /** TODO: Wildcard match validation */
+                    }
+                }
+            }
+        }
+
+        if (responseCode == DnsMessage::ResponseCode::NXDOMAIN && answerCount == 0) {
+            auto [soaStart, soaAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::SOA);
+
+            if (soaStart == 0) {
+                syslog(LOG_DEBUG, "NXDOMAIN with missing SOA record");
+                state = TaskState::RECEIVE_PACKET;
+                currentBuffer = BufferType::ANSWER_BUFFER;
+                dnssecState = DnssecState::NON_DNSSEC;
+                nextDnssecState = DnssecState::NON_DNSSEC;
+                return true;
+            }
+
+            bool hasNsec3Records = false;
+
+            parser.reset();
+
+            auto [nsecStart, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+            if (0 != nsecStart) {
+                hasNsec3Records = true;
+            }
+
+            /** Cannot be smaller than the root label */
+            uint8_t soaCount = std::min(answerMessage->countLabels(soaAfterName), static_cast<uint8_t>(1));
+
+            uint16_t position = DnsMessage::DNS_HEADER_LENGTH;
+            uint16_t previousLabel = DnsMessage::DNS_HEADER_LENGTH;
+            std::pair<uint16_t, uint16_t> closestEncloserLocation{};
+            std::pair<uint16_t, uint16_t> coverLocation{};
+
+            while (hasNsec3Records) {
+                previousLabel = position;
+                position = answerMessage->getNextLabel(position);
+
+                if (previousLabel == position) {
+                    break;
+                }
+
+                if (position == 0) {
+                    break;
+                }
+
+                uint8_t labelCount = answerMessage->countLabels(position);
+
+                if (labelCount < soaCount) {
+                    break;
+                }
+
+                closestEncloserLocation = answerMessage->getMatchingNsec3(position);
+
+                if (closestEncloserLocation.first != 0) {
+                    coverLocation = answerMessage->getCoveringNsec3(previousLabel);
+
+                    if (coverLocation.first == 0) {
+                        syslog(LOG_DEBUG, "Missing next closer in NSEC3 proof");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    uint8_t tempBefore = answerMessage->getBuffer()[position - 1];
+                    uint8_t tempBeforeTwo = answerMessage->getBuffer()[position - 2];
+
+                    /** Construct wildcard */
+                    answerMessage->getBuffer()[position - 1] = '*';
+                    answerMessage->getBuffer()[position - 2] = 1;
+
+                    coverLocation = answerMessage->getCoveringNsec3(position - 2);
+
+                    answerMessage->getBuffer()[position - 1] = tempBefore;
+                    answerMessage->getBuffer()[position - 2] = tempBeforeTwo;
+
+                    if (coverLocation.first == 0) {
+                        syslog(LOG_DEBUG, "Missing wildcard cover in NSEC3 proof");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    validNsec3 = true;
+                    syslog(LOG_DEBUG, "NXDOMAIN NSEC3 validation complete");
+                    break;
+                }
+            }
+        }
+
+        if (responseCode == DnsMessage::ResponseCode::NOERROR && answerCount == 0) {
+            uint16_t position = DnsMessage::DNS_HEADER_LENGTH;
+
+            auto [firstNsec, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+            if (firstNsec != 0) {
+                nsecCount++;
+                std::array<std::pair<uint16_t, uint16_t>, 3> nsecRecords{};
+
+                nsecRecords[0].first = firstNsec;
+                nsecRecords[0].second = nsecAfterName;
+
+                nsecRecords[1] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+                if (nsecRecords[1].first != 0) {
+                    nsecCount++;
+                    nsecRecords[2] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC3);
+
+                    if (nsecRecords[2].first != 0) {
+                        nsecCount++;
+                    }
+                }
+
+                /** We only have one record, check if only the type is missing */
+                if (nsecRecords[1].first == 0) {
+                    const uint16_t labelEndPosition = answerMessage->getNamePosition(position);
+
+                    std::array<char, 32U> shaHash;
+
+                    answerMessage->binaryToNsecHash(position, labelEndPosition - position, shaHash.data());
+
+                    if (0 != memcmp(shaHash.data(), &answerMessage->getBuffer()[firstNsec + 1], 32)) {
+                        /** TODO: Handle wildcard match */
+                        syslog(LOG_DEBUG, "There was only one NSEC3 record, but not the question");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    auto result = answerMessage->isTypeInNsecBitmap(nsecAfterName, static_cast<uint16_t>(answerMessage->getRecordType(labelEndPosition)), true);
+
+                    if (result == std::nullopt) {
+                        syslog(LOG_DEBUG, "There was an error during the parsing of the NSEC3 bitmap");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    if (!result.value()) {
+                        syslog(LOG_DEBUG, "Record is not in NSEC3 type field");
+                        validNsec3 = true;
+                    }
+                }
+            }
+        }
+
+        bool validNsec = false;
+
+        if (!validNsec3) {
+            if (responseCode == DnsMessage::ResponseCode::NOERROR && answerCount == 0) {
+                parser.reset();
+
+                while(true) {
+                    auto [firstNsec, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC);
+
+                    if (firstNsec == 0) {
+                        break;
+                    }
+
+                    if (answerMessage->compareLabelListsBinary(firstNsec, DnsMessage::DNS_HEADER_LENGTH) == 0) {
+                        const uint16_t labelEndPosition = answerMessage->getNamePosition(DnsMessage::DNS_HEADER_LENGTH);
+
+                        auto result = answerMessage->isTypeInNsecBitmap(nsecAfterName, static_cast<uint16_t>(answerMessage->getRecordType(labelEndPosition)), false);
+
+                        if (result == std::nullopt) {
+                            syslog(LOG_DEBUG, "There was an error during the parsing of the NSEC bitmap");
+                            state = TaskState::RECEIVE_PACKET;
+                            currentBuffer = BufferType::ANSWER_BUFFER;
+                            dnssecState = DnssecState::NON_DNSSEC;
+                            nextDnssecState = DnssecState::NON_DNSSEC;
+                            return true;
+                        }
+
+                        if (!result.value()) {
+                            syslog(LOG_DEBUG, "Record is not in NSEC type field");
+                            validNsec = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (responseCode == DnsMessage::ResponseCode::NXDOMAIN && answerCount == 0) {
+                parser.reset();
+
+                bool hasNsecRecords = false;
+
+                auto [nsecStart, nsecAfterName] = parser.parseNext(DnsMessage::SectionType::AUTHORITY, DnsMessage::RecordType::NSEC);
+
+                if (0 != nsecStart) {
+                    hasNsecRecords = true;
+                }
+
+                if (hasNsecRecords) {
+                    uint16_t commonSuffixStart = answerMessage->getCommonSuffix(DnsMessage::DNS_HEADER_LENGTH, nsecStart, nsecAfterName + DnsMessage::LEN_RR_FIXED);
+
+                    if (commonSuffixStart == 0) {
+                        syslog(LOG_DEBUG, "Common suffix could not be determined for closest encloser NSEC proof");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    auto coverLocation = answerMessage->getCoveringNsec(DnsMessage::DNS_HEADER_LENGTH);
+
+                    if (coverLocation.first == 0) {
+                        syslog(LOG_DEBUG, "Missing next closer in NSEC proof");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    uint16_t position = commonSuffixStart;
+                    uint8_t tempBefore = answerMessage->getBuffer()[position - 1];
+                    uint8_t tempBeforeTwo = answerMessage->getBuffer()[position - 2];
+
+                    /** Construct wildcard */
+                    answerMessage->getBuffer()[position - 1] = '*';
+                    answerMessage->getBuffer()[position - 2] = 1;
+
+                    coverLocation = answerMessage->getCoveringNsec(position - 2);
+
+                    answerMessage->getBuffer()[position - 1] = tempBefore;
+                    answerMessage->getBuffer()[position - 2] = tempBeforeTwo;
+
+                    if (coverLocation.first == 0) {
+                        syslog(LOG_DEBUG, "Missing wildcard cover in NSEC proof");
+                        state = TaskState::RECEIVE_PACKET;
+                        currentBuffer = BufferType::ANSWER_BUFFER;
+                        dnssecState = DnssecState::NON_DNSSEC;
+                        nextDnssecState = DnssecState::NON_DNSSEC;
+                        return true;
+                    }
+
+                    validNsec = true;
+                    syslog(LOG_DEBUG, "NXDOMAIN NSEC validation complete");
+                }
+            }
+
+            if (!validNsec) {
+                syslog(LOG_DEBUG, "NSEC validation failed");
+                state = TaskState::RECEIVE_PACKET;
+                currentBuffer = BufferType::ANSWER_BUFFER;
+                dnssecState = DnssecState::NON_DNSSEC;
+                nextDnssecState = DnssecState::NON_DNSSEC;
+                return true;
+            }
+        }
     }
 
-    auto *rrsigHeader = answerMessage->getRrsigHeader(rrsigAfterName);
+    parser.reset();
 
-    if (!answerMessage->validateRrSigTimestamp(rrsigAfterName)) {
-        syslog(LOG_DEBUG, "RRSIG timestamp out of range");
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::ANSWER_BUFFER;
-        dnssecState = DnssecState::NON_DNSSEC;
-        nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
-    }
+    uint16_t rrSigCount = 0;
 
-    storeOriginalType(copy_buffer);
+    while (true) {
+        auto [rrsigStart, rrsigAfterName] = parser.parseNext(answerCount == 0 ? DnsMessage::SectionType::AUTHORITY : DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::RRSIG);
 
-    const uint16_t typeCovered = rrsigHeader->rdata.getTypeCovered();
+        if (0 == rrsigStart) {
+            if (rrSigCount > 0) {
+                if (rrSigCount < nsecCount + 1) {
+                    syslog(LOG_DEBUG, "Not enough RRSIGs in the record for NSEC3 + SOA validation");
+                    state = TaskState::RECEIVE_PACKET;
+                    currentBuffer = BufferType::ANSWER_BUFFER;
+                    dnssecState = DnssecState::NON_DNSSEC;
+                    nextDnssecState = DnssecState::NON_DNSSEC;
+                    return true;
+                }
 
-    if (originalQueryType != static_cast<DnsMessage::RecordType>(typeCovered)) {
-        syslog(LOG_DEBUG, "RRSIG (%u) does not cover original type (%u)", typeCovered, static_cast<uint16_t>(originalQueryType));
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::ANSWER_BUFFER;
-        dnssecState = DnssecState::NON_DNSSEC;
-        nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
-    }
+                break;
+            }
 
-    if (key_request_buffer.getBuffer() == nullptr) {
-        key_request_buffer.updateBuffer(std::make_unique<uint8_t[]>(udpPayloadSize), udpPayloadSize);
-    }
+            syslog(LOG_DEBUG, "DNSSEC validation requested, but RRSIG and NSEC3 not found");
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+            return true;
+        }
 
-    if (answerMessage->compareLabelListsBinary(DnsMessage::DNS_HEADER_LENGTH, rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED) != 0) {
-        syslog(LOG_DEBUG, "RRSIG Signer's name is not equal to question name");
-        const uint16_t qnameEnd = copy_buffer.getNamePosition(DnsMessage::DNS_HEADER_LENGTH);
-        const uint16_t signerNameEnd = answerMessage->getNamePosition(rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED);
+        rrSigCount++;
 
-        memcpy(key_request_buffer.getBuffer(), copy_buffer.getBuffer(), DnsMessage::DNS_HEADER_LENGTH);
-        
-        uint16_t position = DnsMessage::DNS_HEADER_LENGTH;
+        auto *rrsigHeader = answerMessage->getRrsigHeader(rrsigAfterName);
 
-        memcpy(&key_request_buffer.getBuffer()[position],
-                &answerMessage->getBuffer()[rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED], signerNameEnd - rrsigAfterName - DnsMessage::LEN_RRSIG_FIXED);
+        if (!answerMessage->validateRrSigTimestamp(rrsigAfterName)) {
+            syslog(LOG_DEBUG, "RRSIG timestamp out of range");
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+            return true;
+        }
 
-        position += signerNameEnd - rrsigAfterName - DnsMessage::LEN_RRSIG_FIXED;
+        if (answerCount == 0) {
+            if (validNsec3) {
+                originalQueryType = DnsMessage::RecordType::NSEC3;
+            } else {
+                originalQueryType = DnsMessage::RecordType::NSEC;
+            }
+        } else {
+            storeOriginalType(copy_buffer);
+        }
 
-        memcpy(&key_request_buffer.getBuffer()[position], &copy_buffer.getBuffer()[qnameEnd], copy_buffer.getSize() - qnameEnd);
+        const uint16_t typeCovered = rrsigHeader->rdata.getTypeCovered();
 
-        position += copy_buffer.getSize() - qnameEnd;
+        bool typeCoveredValid = false;
 
-        key_request_buffer.setSize(position);
-    } else {
-        copy_buffer.copyBuffer(&key_request_buffer);
+        if (originalQueryType == DnsMessage::RecordType::NSEC) {
+            if (static_cast<DnsMessage::RecordType>(typeCovered) == DnsMessage::RecordType::NSEC ||
+                    static_cast<DnsMessage::RecordType>(typeCovered) == DnsMessage::RecordType::SOA) {
+                typeCoveredValid = true;
+            }
+        } else if (originalQueryType == DnsMessage::RecordType::NSEC3) {
+            if (static_cast<DnsMessage::RecordType>(typeCovered) == DnsMessage::RecordType::NSEC3 ||
+                    static_cast<DnsMessage::RecordType>(typeCovered) == DnsMessage::RecordType::SOA) {
+                typeCoveredValid = true;
+            }
+        } else {
+            if (originalQueryType == static_cast<DnsMessage::RecordType>(typeCovered)) {
+                typeCoveredValid = true;
+            }
+        }
+
+        if (!typeCoveredValid) {
+            syslog(LOG_DEBUG, "RRSIG (%u) does not cover original type (%u)", typeCovered, static_cast<uint16_t>(originalQueryType));
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+            return true;
+        }
+
+        if (rrSigCount == 1) {
+            if (key_request_buffer.getBuffer() == nullptr) {
+                key_request_buffer.updateBuffer(std::make_unique<uint8_t[]>(udpPayloadSize), udpPayloadSize);
+            }
+
+            if (answerMessage->compareLabelListsBinary(DnsMessage::DNS_HEADER_LENGTH, rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED) != 0) {
+                syslog(LOG_DEBUG, "RRSIG Signer's name is not equal to question name");
+                const uint16_t qnameEnd = copy_buffer.getNamePosition(DnsMessage::DNS_HEADER_LENGTH);
+                const uint16_t signerNameEnd = answerMessage->getNamePosition(rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED);
+
+                memcpy(key_request_buffer.getBuffer(), copy_buffer.getBuffer(), DnsMessage::DNS_HEADER_LENGTH);
+
+                uint16_t position = DnsMessage::DNS_HEADER_LENGTH;
+
+                memcpy(&key_request_buffer.getBuffer()[position],
+                       &answerMessage->getBuffer()[rrsigAfterName + DnsMessage::LEN_RRSIG_FIXED], signerNameEnd - rrsigAfterName - DnsMessage::LEN_RRSIG_FIXED);
+
+                position += signerNameEnd - rrsigAfterName - DnsMessage::LEN_RRSIG_FIXED;
+
+                memcpy(&key_request_buffer.getBuffer()[position], &copy_buffer.getBuffer()[qnameEnd], copy_buffer.getSize() - qnameEnd);
+
+                position += copy_buffer.getSize() - qnameEnd;
+
+                key_request_buffer.setSize(position);
+
+                key_request_buffer.copyBuffer(&copy_buffer);
+            } else {
+                copy_buffer.copyBuffer(&key_request_buffer);
+            }
+        }
     }
 
     if (!key_request_buffer.setQueryType(DnsMessage::RecordType::DNSKEY)) {
@@ -496,7 +962,7 @@ auto Task::handleDnskeyResponseState() -> bool {
         currentBuffer = BufferType::KEY_ANSWER_BUFFER;
         nextDnssecState = DnssecState::DNSKEY_RESPONSE;
         syslog(LOG_WARNING, "Received a query instead of a response");
-        return false;
+        return true;
     }
 
     if (!key_answer_buffer.validateQuestionSection(key_request_buffer)) {
@@ -504,7 +970,7 @@ auto Task::handleDnskeyResponseState() -> bool {
         currentBuffer = BufferType::KEY_ANSWER_BUFFER;
         nextDnssecState = DnssecState::DNSKEY_RESPONSE;
         syslog(LOG_DEBUG, "Query question section does not match dnskey answer question section");
-        return false;
+        return true;
     }
 
     if (!key_answer_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::DNSKEY)) {
@@ -512,40 +978,69 @@ auto Task::handleDnskeyResponseState() -> bool {
         currentBuffer = BufferType::KEY_ANSWER_BUFFER;
         nextDnssecState = DnssecState::DNSKEY_RESPONSE;
         syslog(LOG_DEBUG, "DNSSEC validation requested, but DNSKEY not found");
-        return false;
+        return true;
     }
 
     syslog(LOG_DEBUG, "Got DNSKEY answer");
 
-    auto [rrsigStart, rrsigAfterName] = DnsMessage::RecordParser(*answerMessage).parseNext(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::RRSIG);
+    DnsMessage::RecordParser answer_parser(*answerMessage);
 
-    auto validationResult = answerMessage->validateRrSigSignature(originalQueryType, rrsigAfterName, key_answer_buffer);
+    bool isNsecCheck = false;
 
-    if (validationResult == DnsMessage::SignatureValidationResult::KEY_NOT_FOUND) {
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::KEY_ANSWER_BUFFER;
-        nextDnssecState = DnssecState::DNSKEY_RESPONSE;
-        syslog(LOG_DEBUG, "Could not find matching DNSKEY for ZSK");
-        return false;
+    if (originalQueryType == DnsMessage::RecordType::NSEC || originalQueryType == DnsMessage::RecordType::NSEC3) {
+        isNsecCheck = true;
     }
 
-    if (validationResult == DnsMessage::SignatureValidationResult::TYPE_COVERED_INVALID) {
-        syslog(LOG_DEBUG, "RRSIG does not cover original type for ZSK");
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::ANSWER_BUFFER;
-        dnssecState = DnssecState::NON_DNSSEC;
-        nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
-    }
+    while (true) {
+        auto [rrsigStart, rrsigAfterName] = answer_parser.parseNext(
+                                                isNsecCheck ? DnsMessage::SectionType::AUTHORITY : DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::RRSIG);
 
-    /** TODO: Should this be here, or conditionally in DNSKEY_REQUEST? */
-    if (validationResult == DnsMessage::SignatureValidationResult::TIMESTAMP_INVALID) {
-        syslog(LOG_DEBUG, "RRSIG timestamp out of range for ZSK");
-        state = TaskState::RECEIVE_PACKET;
-        currentBuffer = BufferType::ANSWER_BUFFER;
-        dnssecState = DnssecState::NON_DNSSEC;
-        nextDnssecState = DnssecState::NON_DNSSEC;
-        return false;
+        if (rrsigStart == 0) {
+            break;
+        }
+
+        DnsMessage::SectionType validatedSection = DnsMessage::SectionType::ANSWER;
+        DnsMessage::RecordType validatedType = originalQueryType;
+
+        if (isNsecCheck) {
+            auto *rrsigHeader = answerMessage->getRrsigHeader(rrsigAfterName);
+
+            auto typeCovered = rrsigHeader->rdata.getTypeCovered();
+
+            if (typeCovered == static_cast<uint16_t>(originalQueryType) || typeCovered == static_cast<uint16_t>(DnsMessage::RecordType::SOA)) {
+                validatedType = static_cast<DnsMessage::RecordType>(typeCovered);
+                validatedSection = DnsMessage::SectionType::AUTHORITY;
+            }
+        }
+
+        auto validationResult = answerMessage->validateRrSigSignature(validatedSection, validatedType, rrsigStart, rrsigAfterName, key_answer_buffer);
+
+        if (validationResult == DnsMessage::SignatureValidationResult::KEY_NOT_FOUND) {
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::KEY_ANSWER_BUFFER;
+            nextDnssecState = DnssecState::DNSKEY_RESPONSE;
+            syslog(LOG_DEBUG, "Could not find matching DNSKEY for ZSK");
+            return true;
+        }
+
+        if (validationResult == DnsMessage::SignatureValidationResult::TYPE_COVERED_INVALID) {
+            syslog(LOG_DEBUG, "RRSIG does not cover original type for ZSK");
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+            return true;
+        }
+
+        /** TODO: Should this be here, or conditionally in DNSKEY_REQUEST? */
+        if (validationResult == DnsMessage::SignatureValidationResult::TIMESTAMP_INVALID) {
+            syslog(LOG_DEBUG, "RRSIG timestamp out of range for ZSK");
+            state = TaskState::RECEIVE_PACKET;
+            currentBuffer = BufferType::ANSWER_BUFFER;
+            dnssecState = DnssecState::NON_DNSSEC;
+            nextDnssecState = DnssecState::NON_DNSSEC;
+            return true;
+        }
     }
 
     syslog(LOG_DEBUG, "RRSet validation successful");
@@ -561,10 +1056,10 @@ auto Task::handleDnskeyResponseState() -> bool {
             currentBuffer = BufferType::ANSWER_BUFFER;
             dnssecState = DnssecState::NON_DNSSEC;
             nextDnssecState = DnssecState::NON_DNSSEC;
-            return false;
+            return true;
         }
 
-        auto validationResult = key_answer_buffer.validateRrSigSignature(DnsMessage::RecordType::DNSKEY, rrsigAfterName, key_answer_buffer);
+        auto validationResult = key_answer_buffer.validateRrSigSignature(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::DNSKEY, rrsigStart, rrsigAfterName, key_answer_buffer);
 
         if (validationResult == DnsMessage::SignatureValidationResult::KEY_NOT_FOUND) {
             syslog(LOG_DEBUG, "Could not find matching DNSKEY for KSK");
@@ -642,7 +1137,7 @@ auto Task::handleNsListResponseState() -> bool {
         currentBuffer = BufferType::LIST_BUFFER;
         nextDnssecState = DnssecState::NS_LIST_RESPONSE;
         syslog(LOG_WARNING, "Received an ns query instead of a response");
-        return false;
+        return true;
     }
 
     if (!list_buffer.validateQuestionSection(key_request_buffer)) {
@@ -650,7 +1145,7 @@ auto Task::handleNsListResponseState() -> bool {
         currentBuffer = BufferType::LIST_BUFFER;
         nextDnssecState = DnssecState::NS_LIST_RESPONSE;
         syslog(LOG_DEBUG, "Query question section does not match ds answer question section");
-        return false;
+        return true;
     }
 
     if (!list_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::NS)) {
@@ -658,7 +1153,7 @@ auto Task::handleNsListResponseState() -> bool {
         currentBuffer = BufferType::LIST_BUFFER;
         nextDnssecState = DnssecState::NS_LIST_RESPONSE;
         syslog(LOG_DEBUG, "DNSSEC validation requested, but NS not found");
-        return false;
+        return true;
     }
 
     syslog(LOG_DEBUG, "NS list acquired");
@@ -708,7 +1203,7 @@ auto Task::handleNsAaaaResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_AAAA_RESPONSE;
         syslog(LOG_WARNING, "Received an ns aaaa query instead of a response");
-        return false;
+        return true;
     }
 
     if (!address_buffer.validateQuestionSection(key_request_buffer)) {
@@ -716,7 +1211,7 @@ auto Task::handleNsAaaaResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_AAAA_RESPONSE;
         syslog(LOG_DEBUG, "Query question section does not match ds answer question section");
-        return false;
+        return true;
     }
 
     if (!address_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::AAAA)) {
@@ -724,13 +1219,13 @@ auto Task::handleNsAaaaResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_AAAA_RESPONSE;
         syslog(LOG_DEBUG, "DNSSEC validation requested, but NS AAAA not found");
-        return false;
+        return true;
     }
 
     auto [aaaaStart, aaaaAfterName] = DnsMessage::RecordParser(address_buffer).parseNext(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::AAAA);
 
     memcpy(&(reinterpret_cast<sockaddr_in6*>(&delegation_address)->sin6_addr),
-        &address_buffer.getBuffer()[aaaaAfterName + DnsMessage::LEN_RR_FIXED], DnsMessage::LEN_IPV6_ADDR);
+           &address_buffer.getBuffer()[aaaaAfterName + DnsMessage::LEN_RR_FIXED], DnsMessage::LEN_IPV6_ADDR);
 
     reinterpret_cast<sockaddr_in6*>(&delegation_address)->sin6_port = htons(Configuration::DELEGATION_DNS_PORT);
 
@@ -767,7 +1262,7 @@ auto Task::handleNsAResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_A_RESPONSE;
         syslog(LOG_WARNING, "Received an ns a query instead of a response");
-        return false;
+        return true;
     }
 
     if (!address_buffer.validateQuestionSection(key_request_buffer)) {
@@ -775,7 +1270,7 @@ auto Task::handleNsAResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_A_RESPONSE;
         syslog(LOG_DEBUG, "Query question section does not match ns a answer question section");
-        return false;
+        return true;
     }
 
     if (!address_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::A)) {
@@ -783,7 +1278,7 @@ auto Task::handleNsAResponseState() -> bool {
         currentBuffer = BufferType::ADDRESS_BUFFER;
         nextDnssecState = DnssecState::NS_A_RESPONSE;
         syslog(LOG_DEBUG, "DNSSEC validation requested, but NS A not found");
-        return false;
+        return true;
     }
 
     auto [aStart, aAfterName] = DnsMessage::RecordParser(address_buffer).parseNext(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::A);
@@ -801,17 +1296,23 @@ auto Task::handleNsAResponseState() -> bool {
 }
 
 auto Task::handleDsRequest() -> bool {
-    auto result = createSocket(delegation_address, &delegation_socket);
+    if (delegation_socket.fd != -1) {
+        if (handler != nullptr) {
+            handler->removeSocket(&delegation_socket);
+        }
+    }
+
+    auto result = createSocket(delegation_address, &delegation_socket, SocketProtocol::UDP);
 
     switch (result) {
         case SocketCreationResult::RECEIVE_TIMEOUT_FAILURE:
             syslog(LOG_ERR, "Couldn't set delegation socket option for receive timeout %s", strerror(errno));
             return true;
-        
+
         case SocketCreationResult::SEND_TIMEOUT_FAILURE:
             syslog(LOG_ERR, "Couldn't set delegation socket option for send timeout %s", strerror(errno));
             return true;
-        
+
         case SocketCreationResult::SUCCESS:
             storeOriginalType(copy_buffer);
 
@@ -826,6 +1327,10 @@ auto Task::handleDsRequest() -> bool {
                 return true;
             }
 
+            if (handler != nullptr) {
+                handler->addSocket(&delegation_socket);
+            }
+
             socketType = SocketType::DELEGATION_SOCKET;
             state = TaskState::SEND_PACKET;
             currentBuffer = BufferType::COPY_BUFFER;
@@ -836,7 +1341,7 @@ auto Task::handleDsRequest() -> bool {
 
             return false;
 
-        /** Defaulting to CREATION_FAILURE */                                        
+        /** Defaulting to CREATION_FAILURE */
         default:
             syslog(LOG_INFO, "Couldn't create delegation socket");
             return true;
@@ -849,7 +1354,7 @@ auto Task::handleDsResponse() -> bool {
         currentBuffer = BufferType::DS_BUFFER;
         nextDnssecState = DnssecState::DS_RESPONSE;
         syslog(LOG_WARNING, "Received a ds query instead of a response");
-        return false;
+        return true;
     }
 
     if (!ds_buffer.validateQuestionSection(copy_buffer)) {
@@ -857,7 +1362,7 @@ auto Task::handleDsResponse() -> bool {
         currentBuffer = BufferType::DS_BUFFER;
         nextDnssecState = DnssecState::DS_RESPONSE;
         syslog(LOG_DEBUG, "Query question section does not match ds answer question section");
-        return false;
+        return true;
     }
 
     if (!ds_buffer.hasRecordType(DnsMessage::SectionType::ANSWER, DnsMessage::RecordType::DS)) {
@@ -865,7 +1370,7 @@ auto Task::handleDsResponse() -> bool {
         currentBuffer = BufferType::DS_BUFFER;
         nextDnssecState = DnssecState::DS_RESPONSE;
         syslog(LOG_DEBUG, "DNSSEC validation requested, but DS not found");
-        return false;
+        return true;
     }
 
     bool dsValidated = false;
@@ -887,7 +1392,7 @@ auto Task::handleDsResponse() -> bool {
                 currentBuffer = BufferType::DS_BUFFER;
                 nextDnssecState = DnssecState::DS_RESPONSE;
                 syslog(LOG_DEBUG, "Could not find matching DNSKEY for DS");
-                return false;
+                return true;
             }
 
             auto *dnsKeyHeader = key_answer_buffer.getDnsKeyHeader(dnsKeyAfterName);
@@ -970,7 +1475,7 @@ auto Task::handleDsResponse() -> bool {
 
                 return false;
             }
-            
+
             syslog(LOG_DEBUG, "Hash does not match");
         }
     }
@@ -991,6 +1496,9 @@ auto Task::handleState() -> bool {
         case TaskState::CREATE_SOCKET:
             return handleCreateSocketState();
 
+        case TaskState::CREATE_SOCKET_RESULT:
+            return handleCreateSocketResultState();
+
         case TaskState::PREPARE_FIRST_FORWARD: {
             if (nullptr == answer_buffer.getBuffer()) {
                 answer_buffer.updateBuffer(std::make_unique<uint8_t[]>(udpPayloadSize), udpPayloadSize);
@@ -1000,7 +1508,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::ANSWER_BUFFER;
             nextState = TaskState::FIRST_ANSWER;
 
-            return false;
+            return true;
         }
 
         case TaskState::PREPARE_SECOND_FORWARD: {
@@ -1008,7 +1516,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::ANSWER_BUFFER;
             nextState = TaskState::A_REQUEST_SENT;
 
-            return false;
+            return true;
         }
 
         case TaskState::SEND_PACKET:
@@ -1059,7 +1567,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::KEY_ANSWER_BUFFER;
             nextDnssecState = DnssecState::DNSKEY_RESPONSE;
 
-            return false;
+            return true;
         }
 
         case DnssecState::DNSKEY_RESPONSE:
@@ -1077,7 +1585,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::LIST_BUFFER;
             nextDnssecState = DnssecState::NS_LIST_RESPONSE;
 
-            return false;
+            return true;
         }
 
         case DnssecState::NS_LIST_RESPONSE:
@@ -1095,7 +1603,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::ADDRESS_BUFFER;
             nextDnssecState = DnssecState::NS_AAAA_RESPONSE;
 
-            return false;
+            return true;
         }
 
         case DnssecState::NS_AAAA_RESPONSE:
@@ -1113,7 +1621,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::ADDRESS_BUFFER;
             nextDnssecState = DnssecState::NS_A_RESPONSE;
 
-            return false;
+            return true;
         }
 
         case DnssecState::NS_A_RESPONSE:
@@ -1135,7 +1643,7 @@ auto Task::handleState() -> bool {
             currentBuffer = BufferType::DS_BUFFER;
             nextDnssecState = DnssecState::DS_RESPONSE;
 
-            return false;
+            return true;
         }
 
         case DnssecState::DS_RESPONSE:
@@ -1159,19 +1667,19 @@ auto Task::getBufferByType(BufferType type) -> DnsMessage * {
 
         case BufferType::ANSWER_BUFFER:
             return &answer_buffer;
-        
+
         case BufferType::COPY_BUFFER:
             return &copy_buffer;
-        
+
         case BufferType::KEY_REQUEST_BUFFER:
             return &key_request_buffer;
 
         case BufferType::KEY_ANSWER_BUFFER:
             return &key_answer_buffer;
-        
+
         case BufferType::LIST_BUFFER:
             return &list_buffer;
-        
+
         case BufferType::ADDRESS_BUFFER:
             return &address_buffer;
 
@@ -1180,7 +1688,7 @@ auto Task::getBufferByType(BufferType type) -> DnsMessage * {
 
         case BufferType::FORGED_BUFFER:
             return &forged_buffer;
-        
+
         default:
             return nullptr;
     }
@@ -1197,23 +1705,16 @@ void Task::setBufferByType(BufferType type, std::unique_ptr<uint8_t[]> buffer, s
 }
 
 auto Task::receivePacket(BufferType type) -> bool {
-    int current_socket;
+    SocketContext *current_socket;
 
     switch (socketType) {
         case SocketType::RESOLVER_SOCKET:
-            current_socket = query_socket;
+            current_socket = &query_socket;
             break;
 
         case SocketType::DELEGATION_SOCKET:
-            current_socket = delegation_socket;
+            current_socket = &delegation_socket;
             break;
-    }
-
-    int count{};
-    ioctl(current_socket, FIONREAD, &count);
-
-    if (count == 0) {
-        return false;
     }
 
     DnsMessage *buffer = getBufferByType(type);
@@ -1224,20 +1725,118 @@ auto Task::receivePacket(BufferType type) -> bool {
         return false;
     }
 
-    const ssize_t temp_receive_length = recv(current_socket, buffer->getBuffer(), udpPayloadSize, 0);
+    if (current_socket->protocol == SocketProtocol::UDP) {
+        const ssize_t temp_receive_length = recv(current_socket->fd, buffer->getBuffer(), udpPayloadSize, 0);
 
-    if (DnsMessage::DNS_HEADER_LENGTH > temp_receive_length) {
-        if (0 < temp_receive_length) {
-            return false; /* Packet with invalid header, waiting for another one */
+        if (DnsMessage::DNS_HEADER_LENGTH > temp_receive_length) {
+            if (0 < temp_receive_length) {
+                return false; /* Packet with invalid header, waiting for another one */
+            }
+
+            syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+            state = TaskState::NEXT_RESOLVER;
+            return false;
         }
 
-        syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
-        state = TaskState::NEXT_RESOLVER;
-        return false;
+        buffer->setSize(temp_receive_length);
+    } else {
+        ssize_t temp_receive_length{};
+
+        if (total_bytes_to_receive == 0) {
+            uint16_t received_bytes;
+
+            temp_receive_length = recv(current_socket->fd, static_cast<void *>(&received_bytes), 2, 0);
+
+            if (temp_receive_length < 1) {
+                if ((temp_receive_length == -1 && errno != EAGAIN && errno != EWOULDBLOCK) || temp_receive_length == 0) {
+                    if (temp_receive_length != 0) {
+                        syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+                    }
+
+                    state = TaskState::NEXT_RESOLVER;
+
+                    return false;
+                }
+
+                return false;
+            }
+
+            /** TODO: This is a special case, which needs to be handled by storing half of the length, not handling it for now */
+            if (temp_receive_length == 1) {
+                syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+                state = TaskState::NEXT_RESOLVER;
+
+                return false;
+            }
+
+            received_bytes = ntohs(received_bytes);
+
+            if (received_bytes < DnsMessage::DNS_HEADER_LENGTH) {
+                syslog(LOG_ERR, "TCP response received less than DNS header length");
+                state = TaskState::NEXT_RESOLVER;
+
+                return false;
+            }
+
+            if (received_bytes > buffer->getCapacity()) {
+                syslog(LOG_ERR, "TCP response received (%u) is larger than buffer size (%u)", received_bytes, buffer->getCapacity());
+                state = TaskState::NEXT_RESOLVER;
+
+                return false;
+            }
+
+            total_bytes_to_receive = received_bytes;
+            already_handled_bytes = 0;
+
+            syslog(LOG_DEBUG, "Bytes to receive: %u", total_bytes_to_receive);
+        }
+
+        while (already_handled_bytes < total_bytes_to_receive) {
+            temp_receive_length = recv(current_socket->fd, &buffer->getBuffer()[already_handled_bytes], total_bytes_to_receive - already_handled_bytes, 0);
+
+            syslog(LOG_DEBUG, "Received: %ld, currently at: %u, remaining: %u", temp_receive_length, already_handled_bytes, total_bytes_to_receive - already_handled_bytes);
+
+            if (temp_receive_length == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return false;
+                }
+
+                syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+                state = TaskState::NEXT_RESOLVER;
+                already_handled_bytes = 0;
+                total_bytes_to_receive = 0;
+
+                return false;
+            }
+
+            if (temp_receive_length == 0) {
+                syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+                state = TaskState::NEXT_RESOLVER;
+                already_handled_bytes = 0;
+                total_bytes_to_receive = 0;
+
+                return false;
+            }
+
+            already_handled_bytes += temp_receive_length;
+
+            if (already_handled_bytes == total_bytes_to_receive) {
+                syslog(LOG_DEBUG, "Received packet of length %u", total_bytes_to_receive);
+
+                already_handled_bytes = 0;
+                buffer->setSize(total_bytes_to_receive);
+                total_bytes_to_receive = 0;
+
+                return true;
+            }
+        }
     }
 
-    buffer->setSize(temp_receive_length);
-
+    total_bytes_to_receive = 0;
     return true;
 }
 
@@ -1248,7 +1847,7 @@ auto Task::sendRequest(BufferType type, DnsMessage::QrType qrType) -> bool {
         return false; /* Avoiding double error message */
     }
 
-    int socket;
+    SocketContext *active_socket;
     const sockaddr *address;
     socklen_t address_size;
 
@@ -1256,36 +1855,117 @@ auto Task::sendRequest(BufferType type, DnsMessage::QrType qrType) -> bool {
         if (SocketType::RESOLVER_SOCKET == socketType) {
             const auto &resolver = configuration.getExternalResolvers()[currentResolver];
 
-            socket = query_socket;
+            active_socket = &query_socket;
             address = reinterpret_cast<const sockaddr *>(&resolver);
             address_size = sizeof(resolver);
         } else {
-            socket = delegation_socket;
+            active_socket = &delegation_socket;
             address = reinterpret_cast<const sockaddr *>(&delegation_address);
             address_size = sizeof(delegation_address);
         }
     } else {
-        socket = receiver_socket;
+        active_socket = &receiver_socket;
         address = reinterpret_cast<const sockaddr *>(&sender);
         address_size = sender_length;
     }
 
     const size_t whole_length = buffer->getSize();
 
-    /* TODO: Send the A and the AAAA query concurrently */
-    size_t all_sent_bytes = 0;
     ssize_t current_sent_bytes = 0;
 
-    while (all_sent_bytes < whole_length) {
-        current_sent_bytes = sendto(socket, &buffer->getBuffer()[all_sent_bytes], whole_length - all_sent_bytes, 0, address, address_size);
+    /* TODO: Send the A and the AAAA query concurrently */
+    if (active_socket->protocol == SocketProtocol::TCP) {
+        if (already_handled_bytes == 0) {
+            uint16_t message_length = htons(static_cast<uint16_t>(whole_length));
 
-        if (0 >= current_sent_bytes) {
-            return false; /* Avoiding double error message */
+            struct iovec iov[2];
+            iov[0].iov_base = &message_length;
+            iov[0].iov_len  = sizeof(message_length);
+            iov[1].iov_base = buffer->getBuffer();
+            iov[1].iov_len  = whole_length;
+
+            ssize_t temp_sent_bytes = writev(active_socket->fd, iov, 2);
+
+            if (temp_sent_bytes < 2) {
+                syslog(LOG_ERR, "Writev failed");
+                return false; /* Avoiding double error message */
+            }
+
+            already_handled_bytes = temp_sent_bytes - 2;
+
+            if (already_handled_bytes < whole_length) {
+                if (handler != nullptr) {
+                    if (!handler->setEvents(active_socket, EPOLLIN | EPOLLOUT)) {
+                        return false; /* Avoiding double error message */
+                    }
+                }
+            }
         }
 
-        all_sent_bytes += current_sent_bytes;
+        while (already_handled_bytes < whole_length) {
+            current_sent_bytes = send(active_socket->fd, &buffer->getBuffer()[already_handled_bytes], whole_length - already_handled_bytes, 0);
+
+            if (0 >= current_sent_bytes) {
+                if (current_sent_bytes == -1) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        return false;
+                    }
+
+                    already_handled_bytes = 0;
+                    return false;
+                }
+
+                already_handled_bytes = 0;
+                return false; /* Avoiding double error message */
+            }
+
+            already_handled_bytes += current_sent_bytes;
+        }
+    } else {
+        while (already_handled_bytes < whole_length) {
+            current_sent_bytes = sendto(active_socket->fd, &buffer->getBuffer()[already_handled_bytes], whole_length - already_handled_bytes, 0, address, address_size);
+
+            if (0 >= current_sent_bytes) {
+                if (current_sent_bytes == -1) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        return false;
+                    }
+
+                    already_handled_bytes = 0;
+                    return false;
+                }
+
+                already_handled_bytes = 0;
+                return false; /* Avoiding double error message */
+            }
+
+            if (already_handled_bytes == 0 && static_cast<size_t>(current_sent_bytes) < whole_length) {
+                if (handler != nullptr) {
+                    if (!handler->setEvents(active_socket, EPOLLIN | EPOLLOUT)) {
+                        return false; /* Avoiding double error message */
+                    }
+                }
+            }
+
+            already_handled_bytes += current_sent_bytes;
+        }
     }
 
+    if (handler != nullptr) {
+        if (!handler->setEvents(active_socket, EPOLLIN)) {
+            return false;
+        }
+    }
+
+    already_handled_bytes = 0;
     return true;
 }
 
@@ -1343,7 +2023,11 @@ void Task::printState() {
             return;
 
         case TaskState::CREATE_SOCKET:
-            syslog(LOG_DEBUG, "Create socket");
+            syslog(LOG_DEBUG, "State: Create socket");
+            return;
+
+        case TaskState::CREATE_SOCKET_RESULT:
+            syslog(LOG_DEBUG, "State: Create socket result");
             return;
 
         case TaskState::PREPARE_FIRST_FORWARD:
