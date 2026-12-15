@@ -139,7 +139,7 @@ timeout: 1000
 ### tcp_payload_size
 
 - Meaning: The size of the buffer in bytes used to send and receive DNS requests when using TCP sockets. The value of the option must be at least 512.
-- Default value: 512
+- Default value: 2048
 - Type: 16-bit unsigned integer
 
 ### use_diag_timer

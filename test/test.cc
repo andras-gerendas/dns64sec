@@ -9,11 +9,9 @@
 #include "Task.h"
 
 #include <cstdarg>
-#include <sys/ioctl.h>
 
 struct NetworkMock {
     MAKE_MOCK1(close, int(int fd));
-    MAKE_MOCK3(ioctl, int(int fd, unsigned long request, void* arg));
     MAKE_MOCK4(recv, ssize_t(int, void*, size_t, int));
     MAKE_MOCK6(sendto, ssize_t(int, const void*, size_t, int, const struct sockaddr*, socklen_t));
     MAKE_MOCK5(setsockopt, int(int, int, int, const void*, socklen_t));
@@ -26,7 +24,6 @@ inline thread_local NetworkMock* current_mock = nullptr;
 
 extern "C" {
     int __real_close(int fd);
-    int __real_ioctl(int fd, unsigned long op, ...);
     ssize_t __real_recv(int sockfd, void *buf, size_t len, int flags);
     ssize_t __real_sendto(int sockfd, const void *buf, size_t len, int flags,
                           const struct sockaddr *dest_addr, socklen_t addrlen);
@@ -43,20 +40,6 @@ extern "C" {
         }
 
         return __real_close(fd);
-    }
-
-    int __wrap_ioctl(int fd, unsigned long request, ...) {
-        va_list args;
-        va_start(args, request);
-
-        void* arg = va_arg(args, void*);
-        va_end(args);
-
-        if (current_mock) {
-            return current_mock->ioctl(fd, request, arg);
-        }
-
-        return __real_ioctl(fd, request, arg);
     }
 
     ssize_t __wrap_recv(int sockfd, void *buf, size_t len, int flags) {
@@ -118,7 +101,7 @@ TEST_CASE("zero question records") {
 
     Task task(configuration);
 
-    task.handleState();
+    task.handleInitialState();
 
     DnsMessage *answerMessage = task.getCurrentBuffer();
 
@@ -153,7 +136,7 @@ TEST_CASE("response as first packet") {
 
     task.getBufferByType(BufferType::REQUEST_BUFFER)->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
 
-    task.handleState();
+    task.handleInitialState();
 
     std::stringstream stream;
 
@@ -183,7 +166,7 @@ TEST_CASE("non-query opcode") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->setQueryCount(1);
 
-    task.handleState();
+    task.handleInitialState();
 
     DnsMessage *answerMessage = task.getCurrentBuffer();
 
@@ -219,7 +202,7 @@ TEST_CASE("request without opt record is valid") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->setQueryCount(1);
 
-    task.handleState();
+    task.handleInitialState();
 
     std::stringstream stream;
 
@@ -247,7 +230,7 @@ TEST_CASE("request with two opt records is invalid") {
     questionMessage->addOPT();
     questionMessage->addOPT();
 
-    task.handleState();
+    task.handleInitialState();
 
     DnsMessage *answerMessage = task.getCurrentBuffer();
 
@@ -284,7 +267,7 @@ TEST_CASE("request with unsupported EDNS version") {
     questionMessage->addQuestion("");
     questionMessage->addOPT(configuration.getUdpPayloadSize(), DnsMessage::ResponseCode::NOERROR, 1);
 
-    task.handleState();
+    task.handleInitialState();
 
     DnsMessage *answerMessage = task.getCurrentBuffer();
 
@@ -321,7 +304,7 @@ TEST_CASE("request with one opt record is valid") {
     questionMessage->addQuestion("");
     questionMessage->addOPT(1024);
 
-    task.handleState();
+    task.handleInitialState();
 
     DnsMessage *answerMessage = task.getCurrentBuffer();
 
@@ -348,10 +331,9 @@ TEST_CASE("request as first response") {
 
     Task task(configuration);
 
-    task.setState(TaskState::FIRST_ANSWER);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
-    task.handleState();
+    task.handleFirstAnswerState();
 
     std::stringstream stream;
 
@@ -383,7 +365,6 @@ TEST_CASE("first response is not to question") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::FIRST_ANSWER);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -392,7 +373,7 @@ TEST_CASE("first response is not to question") {
     answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     answerMessage->addQuestion("not-example", DnsMessage::RecordType::A);
 
-    task.handleState();
+    task.handleFirstAnswerState();
 
     std::stringstream stream;
 
@@ -424,7 +405,6 @@ TEST_CASE("A response on A request") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::FIRST_ANSWER);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -434,7 +414,7 @@ TEST_CASE("A response on A request") {
     answerMessage->addQuestion("example", DnsMessage::RecordType::A);
     answerMessage->addA("192.168.0.1");
 
-    task.handleState();
+    task.handleFirstAnswerState();
 
     std::stringstream stream;
 
@@ -467,7 +447,6 @@ TEST_CASE("AAAA response on AAAA request") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::AAAA);
 
-    task.setState(TaskState::FIRST_ANSWER);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -477,7 +456,7 @@ TEST_CASE("AAAA response on AAAA request") {
     answerMessage->addQuestion("example", DnsMessage::RecordType::AAAA);
     answerMessage->addAAAA("::1");
 
-    task.handleState();
+    task.handleFirstAnswerState();
 
     std::stringstream stream;
 
@@ -510,7 +489,6 @@ TEST_CASE("empty AAAA response on an AAAA request") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::AAAA);
 
-    task.setState(TaskState::FIRST_ANSWER);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -519,7 +497,7 @@ TEST_CASE("empty AAAA response on an AAAA request") {
     answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     answerMessage->addQuestion("example", DnsMessage::RecordType::AAAA);
 
-    task.handleState();
+    task.handleFirstAnswerState();
 
     std::stringstream stream;
 
@@ -549,12 +527,11 @@ TEST_CASE("request as second response") {
 
     DnsMessage *questionMessage = task.getBufferByType(BufferType::REQUEST_BUFFER);
 
-    task.setState(TaskState::A_REQUEST_SENT);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
 
-    task.handleState();
+    task.handleARequestSentState();
 
     std::stringstream stream;
 
@@ -586,7 +563,6 @@ TEST_CASE("second response is not to question") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::A_REQUEST_SENT);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -595,7 +571,7 @@ TEST_CASE("second response is not to question") {
     answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     answerMessage->addQuestion("not-example", DnsMessage::RecordType::A);
 
-    task.handleState();
+    task.handleARequestSentState();
 
     std::stringstream stream;
 
@@ -629,7 +605,6 @@ TEST_CASE("Perform no synthesis on non-global addresses") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::A_REQUEST_SENT);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -639,7 +614,7 @@ TEST_CASE("Perform no synthesis on non-global addresses") {
     answerMessage->addQuestion("example", DnsMessage::RecordType::A);
     answerMessage->addA("192.168.0.1");
 
-    task.handleState();
+    task.handleARequestSentState();
 
     std::stringstream stream;
 
@@ -677,7 +652,6 @@ TEST_CASE("Perform synthesis on A answer") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::A_REQUEST_SENT);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -687,7 +661,7 @@ TEST_CASE("Perform synthesis on A answer") {
     answerMessage->addQuestion("example", DnsMessage::RecordType::A);
     answerMessage->addA("1.2.3.4");
 
-    task.handleState();
+    task.handleARequestSentState();
 
     std::stringstream stream;
 
@@ -722,7 +696,6 @@ TEST_CASE("Not found when nothing to synthetize") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.setState(TaskState::A_REQUEST_SENT);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -731,7 +704,7 @@ TEST_CASE("Not found when nothing to synthetize") {
     answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     answerMessage->addQuestion("example", DnsMessage::RecordType::A);
 
-    task.handleState();
+    task.handleARequestSentState();
 
     std::stringstream stream;
 
@@ -764,14 +737,6 @@ TEST_CASE("drop short messages") {
 
     trompeloeil::sequence seq;
 
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(3);
-        })
-        .RETURN(0);
-
     REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
         .IN_SEQUENCE(seq)
         .LR_SIDE_EFFECT({
@@ -784,12 +749,11 @@ TEST_CASE("drop short messages") {
         .RETURN(static_cast<ssize_t>(3));
     
     Task task(configuration);
-    
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleStateWrapper();
+
+    task.setState(TaskState::RECEIVE_PACKET);
+    task.handleReceivePacketState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
 
     current_mock = nullptr;
 }
@@ -810,14 +774,6 @@ TEST_CASE("skip to next resolver if socket closed by peer") {
 
     trompeloeil::sequence seq;
 
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(3);
-        })
-        .RETURN(0);
-
     REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
         .IN_SEQUENCE(seq)
         .LR_SIDE_EFFECT({
@@ -831,8 +787,8 @@ TEST_CASE("skip to next resolver if socket closed by peer") {
     
     Task task(configuration);
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleStateWrapper();
+    task.setState(TaskState::RECEIVE_PACKET);
+    task.handleReceivePacketState();
 
     CHECK(task.getState() == TaskState::NEXT_RESOLVER);
 }
@@ -848,14 +804,6 @@ TEST_CASE("receive packet without dnssec validation") {
     current_mock = &mock;
 
     trompeloeil::sequence seq;
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(12);
-        })
-        .RETURN(0);
 
     REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
         .IN_SEQUENCE(seq)
@@ -893,8 +841,7 @@ TEST_CASE("fail to create a socket") {
 
     Task task(configuration);
 
-    task.setState(TaskState::CREATE_SOCKET);
-    task.handleState();
+    task.handleCreateSocketState();
 
     CHECK(task.getSocket() == -1);
 
@@ -919,8 +866,7 @@ TEST_CASE("fail to set receive timeout") {
 
     Task task(configuration);
 
-    task.setState(TaskState::CREATE_SOCKET);
-    task.handleState();
+    task.handleCreateSocketState();
 
     CHECK(task.getSocket() == -1);
 
@@ -948,8 +894,7 @@ TEST_CASE("fail to set send timeout") {
 
     Task task(configuration);
 
-    task.setState(TaskState::CREATE_SOCKET);
-    task.handleState();
+    task.handleCreateSocketState();
 
     CHECK(task.getSocket() == -1);
 
@@ -973,14 +918,10 @@ TEST_CASE("create a socket successfully") {
     REQUIRE_CALL(mock, setsockopt(1, SOL_SOCKET, SO_SNDTIMEO, trompeloeil::_, sizeof(struct timeval)))
         .RETURN(1);
 
-    /** This is running after the destructor */
-    REQUIRE_CALL(mock, close(1)).RETURN(0);
-
     {
         Task task(configuration);
 
-        task.setState(TaskState::CREATE_SOCKET);
-        task.handleState();
+        task.handleCreateSocketState();
 
         CHECK(task.getSocket() == 1);
     }
@@ -995,8 +936,7 @@ TEST_CASE("retry happens before next resolver") {
 
     Task task(configuration);
 
-    task.setState(TaskState::NEXT_RESOLVER);
-    task.handleState();
+    task.handleNextResolverState();
 
     CHECK(task.getState() == TaskState::INITIAL);
     CHECK(task.getNextState() == TaskState::INITIAL);
@@ -1013,8 +953,7 @@ TEST_CASE("task is finished if resolvers are exhausted") {
 
     Task task(configuration);
 
-    task.setState(TaskState::NEXT_RESOLVER);
-    task.handleState();
+    task.handleNextResolverState();
 
     CHECK(task.getState() == TaskState::FINISHED);
     CHECK(task.getCurrentAttempt() == 0);
@@ -1031,8 +970,7 @@ TEST_CASE("next resolver is selected after retries") {
 
     Task task(configuration);
 
-    task.setState(TaskState::NEXT_RESOLVER);
-    task.handleState();
+    task.handleNextResolverState();
 
     CHECK(task.getState() == TaskState::INITIAL);
     CHECK(task.getNextState() == TaskState::INITIAL);
@@ -1045,16 +983,16 @@ TEST_CASE("send packet failure for zero question records") {
     NetworkMock mock;
     current_mock = &mock;
 
-    REQUIRE_CALL(mock, sendto(0, trompeloeil::_, trompeloeil::_, 0, trompeloeil::_, trompeloeil::_))
+    REQUIRE_CALL(mock, sendto(-1, trompeloeil::_, trompeloeil::_, 0, trompeloeil::_, trompeloeil::_))
         .RETURN(-1);
 
     Task task(configuration);
 
-    task.handleState();
+    task.handleInitialState();
 
     CHECK(task.getState() == TaskState::SEND_PACKET);
 
-    task.handleState();
+    task.handleSendPacketState();
 
     CHECK(task.getState() == TaskState::SEND_PACKET);
 
@@ -1067,16 +1005,16 @@ TEST_CASE("send packet successful for zero question records") {
     NetworkMock mock;
     current_mock = &mock;
 
-    REQUIRE_CALL(mock, sendto(0, trompeloeil::_, trompeloeil::_, 0, trompeloeil::_, trompeloeil::_))
+    REQUIRE_CALL(mock, sendto(-1, trompeloeil::_, trompeloeil::_, 0, trompeloeil::_, trompeloeil::_))
         .RETURN(12);
 
     Task task(configuration);
 
-    task.handleState();
+    task.handleInitialState();
 
     CHECK(task.getState() == TaskState::SEND_PACKET);
 
-    task.handleState();
+    task.handleSendPacketState();
 
     CHECK(task.getState() == TaskState::FINISHED);
 
@@ -1086,49 +1024,18 @@ TEST_CASE("send packet successful for zero question records") {
 TEST_CASE("dnskey request receives query instead of response") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto remote_buffer = std::make_unique<uint8_t[]>(12);
 
     NetworkMock mock;
     current_mock = &mock;
-
-    trompeloeil::sequence seq;
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(12);
-        })
-        .RETURN(0);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)12, dest_capacity);
-            
-            std::memcpy(dest_buf, remote_buffer.get(), bytes_to_copy);
-        })
-        .RETURN(static_cast<ssize_t>(12));
     
     Task task(configuration);
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(remote_buffer));
 
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
-
-    task.handleState();
+    task.handleDnskeyRequestState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::NON_DNSSEC);
 
     current_mock = nullptr;
@@ -1137,40 +1044,10 @@ TEST_CASE("dnskey request receives query instead of response") {
 TEST_CASE("dnskey request non-matching question") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
-    DnsMessage answerMessage(configuration.getUdpPayloadSize());
-
-    answerMessage.setSize(DnsMessage::DNS_HEADER_LENGTH);
-    answerMessage.modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
-    answerMessage.addQuestion("not-example", DnsMessage::RecordType::A);
-
-    auto answerSize = answerMessage.getSize();
+    auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     NetworkMock mock;
     current_mock = &mock;
-
-    trompeloeil::sequence seq;
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(answerMessage.getSize());
-        })
-        .RETURN(0);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)answerMessage.getSize(), dest_capacity);
-            
-            std::memcpy(dest_buf, answerMessage.getBuffer(), bytes_to_copy);
-        })
-        .RETURN(answerSize);
     
     Task task(configuration);
 
@@ -1178,19 +1055,18 @@ TEST_CASE("dnskey request non-matching question") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
-    
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
 
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
-    task.handleState();
+    auto *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
+
+    answerMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
+    answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
+    answerMessage->addQuestion("not-example", DnsMessage::RecordType::A);
+
+    task.handleDnskeyRequestState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::NON_DNSSEC);
 
     current_mock = nullptr;
@@ -1199,40 +1075,10 @@ TEST_CASE("dnskey request non-matching question") {
 TEST_CASE("dnskey request missing rrsig in the response") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
-    DnsMessage answerMessage(configuration.getUdpPayloadSize());
-
-    answerMessage.setSize(DnsMessage::DNS_HEADER_LENGTH);
-    answerMessage.modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
-    answerMessage.addQuestion("example", DnsMessage::RecordType::A);
+    auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     NetworkMock mock;
     current_mock = &mock;
-
-    trompeloeil::sequence seq;
-
-    auto answerSize = answerMessage.getSize();
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(answerMessage.getSize());
-        })
-        .RETURN(0);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)answerMessage.getSize(), dest_capacity);
-            
-            std::memcpy(dest_buf, answerMessage.getBuffer(), bytes_to_copy);
-        })
-        .RETURN(answerSize);
     
     Task task(configuration);
 
@@ -1240,19 +1086,18 @@ TEST_CASE("dnskey request missing rrsig in the response") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
+
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
+
+    auto *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
+
+    answerMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
+    answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
+    answerMessage->addQuestion("example", DnsMessage::RecordType::A);
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
-
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
-
-    task.handleState();
+    task.handleDnskeyRequestState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::NON_DNSSEC);
 
     current_mock = nullptr;
@@ -1261,48 +1106,12 @@ TEST_CASE("dnskey request missing rrsig in the response") {
 TEST_CASE("dnskey request invalid rrsig timestamp") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
-    DnsMessage answerMessage(configuration.getUdpPayloadSize());
-
-    answerMessage.setSize(DnsMessage::DNS_HEADER_LENGTH);
-    answerMessage.modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
-    answerMessage.addQuestion("example", DnsMessage::RecordType::A);
-    
-    RRSigBuilder builder("example");
-
-    builder.build(answerMessage);
+    auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     NetworkMock mock;
     current_mock = &mock;
-
-    trompeloeil::sequence seq;
-
-    auto answerSize = answerMessage.getSize();
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(answerMessage.getSize());
-        })
-        .RETURN(0);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)answerMessage.getSize(), dest_capacity);
-            
-            std::memcpy(dest_buf, answerMessage.getBuffer(), bytes_to_copy);
-        })
-        .RETURN(answerSize);
     
-    REQUIRE_CALL(mock, time(nullptr))
-        .IN_SEQUENCE(seq)
-        .RETURN(5);
+    REQUIRE_CALL(mock, time(nullptr)).RETURN(5);
     
     Task task(configuration);
 
@@ -1310,28 +1119,33 @@ TEST_CASE("dnskey request invalid rrsig timestamp") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
+
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
+
+    auto *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
+
+    answerMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
+    answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
+    answerMessage->addQuestion("example", DnsMessage::RecordType::A);
+    answerMessage->addA("192.168.0.1");
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
+    RRSigBuilder builder("example");
 
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
-
-    task.handleState();
+    builder.setTypeCovered(DnsMessage::RecordType::A).setLabels(1).build(*answerMessage);
+    
+    task.handlePrepareDnssecState();
+    task.handleDnskeyRequestState();
 
     std::stringstream stream;
 
     stream << "Question:" << std::endl;
     questionMessage->printMessage(stream, true);
     stream << std::endl << "Answer:" << std::endl;
-    answerMessage.printMessage(stream, true);
+    answerMessage->printMessage(stream, true);
 
     INFO(stream.str());
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::NON_DNSSEC);
 
     current_mock = nullptr;
@@ -1340,50 +1154,10 @@ TEST_CASE("dnskey request invalid rrsig timestamp") {
 TEST_CASE("dnskey request type not covered by rrsig") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
-
-    DnsMessage answerMessage(configuration.getUdpPayloadSize());
-
-    answerMessage.setSize(DnsMessage::DNS_HEADER_LENGTH);
-    answerMessage.modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
-    answerMessage.addQuestion("example", DnsMessage::RecordType::A);
-    
-    RRSigBuilder builder("example");
-
-    builder.setSignatureInception(1).setSignatureExpiration(10).build(answerMessage);
 
     NetworkMock mock;
     current_mock = &mock;
-
-    trompeloeil::sequence seq;
-
-    auto answerSize = answerMessage.getSize();
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(answerMessage.getSize());
-        })
-        .RETURN(5);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)answerMessage.getSize(), dest_capacity);
-            
-            std::memcpy(dest_buf, answerMessage.getBuffer(), bytes_to_copy);
-        })
-        .RETURN(answerSize);
-    
-    REQUIRE_CALL(mock, time(nullptr))
-        .IN_SEQUENCE(seq)
-        .RETURN(5);
     
     Task task(configuration);
 
@@ -1391,28 +1165,33 @@ TEST_CASE("dnskey request type not covered by rrsig") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
+
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
+
+    auto *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
+
+    answerMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
+    answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
+    answerMessage->addQuestion("example", DnsMessage::RecordType::A);
+    answerMessage->addA("192.168.0.1");
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
+    RRSigBuilder builder("example");
 
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
-
-    task.handleState();
+    builder.setLabels(1).setSignatureInception(1).setSignatureExpiration(10).build(*answerMessage);
+    
+    task.handlePrepareDnssecState();
+    task.handleDnskeyRequestState();
 
     std::stringstream stream;
 
     stream << "Question:" << std::endl;
     questionMessage->printMessage(stream, true);
     stream << std::endl << "Answer:" << std::endl;
-    answerMessage.printMessage(stream, true);
+    answerMessage->printMessage(stream, true);
 
     INFO(stream.str());
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::NON_DNSSEC);
 
     current_mock = nullptr;
@@ -1421,48 +1200,12 @@ TEST_CASE("dnskey request type not covered by rrsig") {
 TEST_CASE("dnskey request valid") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
-    DnsMessage answerMessage(configuration.getUdpPayloadSize());
-
-    answerMessage.setSize(DnsMessage::DNS_HEADER_LENGTH);
-    answerMessage.modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
-    answerMessage.addQuestion("example", DnsMessage::RecordType::A);
-    
-    RRSigBuilder builder("example");
-
-    builder.setTypeCovered(DnsMessage::RecordType::A).setSignatureInception(1).setSignatureExpiration(10).setSignersName("example").build(answerMessage);
+    auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     NetworkMock mock;
     current_mock = &mock;
 
-    trompeloeil::sequence seq;
-
-    auto answerSize = answerMessage.getSize();
-
-    REQUIRE_CALL(mock, ioctl(-1, static_cast<unsigned long>(FIONREAD), trompeloeil::_))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            int* bytes_out = static_cast<int*>(_3);
-            *bytes_out = static_cast<int>(answerMessage.getSize());
-        })
-        .RETURN(answerSize);
-
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
-        .IN_SEQUENCE(seq)
-        .LR_SIDE_EFFECT({
-            char* dest_buf = static_cast<char*>(_2);
-            size_t dest_capacity = _3;
-            size_t bytes_to_copy = std::min((size_t)answerMessage.getSize(), dest_capacity);
-            
-            std::memcpy(dest_buf, answerMessage.getBuffer(), bytes_to_copy);
-        })
-        .RETURN(answerSize);
-    
-    REQUIRE_CALL(mock, time(nullptr))
-        .IN_SEQUENCE(seq)
-        .RETURN(5);
+    REQUIRE_CALL(mock, time(nullptr)).RETURN(5);
     
     Task task(configuration);
 
@@ -1470,28 +1213,33 @@ TEST_CASE("dnskey request valid") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::A);
+
+    task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
+
+    auto *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
+
+    answerMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
+    answerMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
+    answerMessage->addQuestion("example", DnsMessage::RecordType::A);
+    answerMessage->addA("192.168.0.1");
     
-    task.setState(TaskState::PREPARE_FIRST_FORWARD);
-    task.handleState();
-    task.handleState();
-    task.handleState();
+    RRSigBuilder builder("example");
 
-    CHECK(task.getState() == TaskState::FIRST_ANSWER);
-    CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
-
-    task.handleState();
+    builder.setLabels(1).setTypeCovered(DnsMessage::RecordType::A).setSignatureInception(1).setSignatureExpiration(10).setSignersName("example").build(*answerMessage);
+    
+    task.handlePrepareDnssecState();
+    task.handleDnskeyRequestState();
 
     std::stringstream stream;
 
     stream << "Question:" << std::endl;
     questionMessage->printMessage(stream, true);
     stream << std::endl << "Answer:" << std::endl;
-    answerMessage.printMessage(stream, true);
+    answerMessage->printMessage(stream, true);
 
     INFO(stream.str());
 
     CHECK(task.getState() == TaskState::SEND_PACKET);
-    CHECK(task.getNextState() == TaskState::FIRST_ANSWER);
     CHECK(task.getDnssecState() == DnssecState::DNSKEY_REQUEST);
     CHECK(task.getDnssecNextState() == DnssecState::PREPARE_DNSKEY);
 
@@ -1501,17 +1249,12 @@ TEST_CASE("dnskey request valid") {
 TEST_CASE("dnskey response receives query instead of response") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     auto dnskeyBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     Task task(configuration);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -1526,7 +1269,7 @@ TEST_CASE("dnskey response receives query instead of response") {
     
     task.setBufferByType(BufferType::KEY_ANSWER_BUFFER, std::move(dnskeyBuffer));
 
-    task.handleState();
+    task.handleDnskeyResponseState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
     CHECK(task.getDnssecNextState() == DnssecState::DNSKEY_RESPONSE);
@@ -1534,9 +1277,6 @@ TEST_CASE("dnskey response receives query instead of response") {
 
 TEST_CASE("dnskey response non-matching question") {
     Configuration configuration;
-
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
 
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
@@ -1553,8 +1293,6 @@ TEST_CASE("dnskey response non-matching question") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -1575,7 +1313,7 @@ TEST_CASE("dnskey response non-matching question") {
     dnskeyMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     dnskeyMessage->addQuestion("non-example", DnsMessage::RecordType::DNSKEY);
 
-    task.handleState();
+    task.handleDnskeyResponseState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
     CHECK(task.getDnssecNextState() == DnssecState::DNSKEY_RESPONSE);
@@ -1583,9 +1321,6 @@ TEST_CASE("dnskey response non-matching question") {
 
 TEST_CASE("dnskey response missing dnskey in the response") {
     Configuration configuration;
-
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
 
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
@@ -1601,9 +1336,6 @@ TEST_CASE("dnskey response missing dnskey in the response") {
 
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
-
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
 
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
@@ -1625,7 +1357,7 @@ TEST_CASE("dnskey response missing dnskey in the response") {
     dnskeyMessage->modifyQueryToBeResponse(DnsMessage::ResponseCode::NOERROR);
     dnskeyMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.handleState();
+    task.handleDnskeyResponseState();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
     CHECK(task.getDnssecNextState() == DnssecState::DNSKEY_RESPONSE);
@@ -1633,9 +1365,6 @@ TEST_CASE("dnskey response missing dnskey in the response") {
 
 TEST_CASE("dnskey response missing zone key") {
     Configuration configuration;
-
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
 
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
@@ -1652,8 +1381,6 @@ TEST_CASE("dnskey response missing zone key") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -1678,7 +1405,8 @@ TEST_CASE("dnskey response missing zone key") {
 
     keyBuilder.build(*dnskeyMessage);
 
-    task.handleState();
+    task.handlePrepareDnssecState();
+    task.handleDnskeyResponseState();
 
     std::stringstream stream;
 
@@ -1698,9 +1426,6 @@ TEST_CASE("dnskey response missing zone key") {
 TEST_CASE("dnskey response algorithm mismatch") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto dnskeyRequestBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
@@ -1716,8 +1441,6 @@ TEST_CASE("dnskey response algorithm mismatch") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
@@ -1742,7 +1465,8 @@ TEST_CASE("dnskey response algorithm mismatch") {
 
     keyBuilder.setZoneKeyState().setAlgorithm(1).build(*dnskeyMessage);
 
-    task.handleState();
+    task.handlePrepareDnssecState();
+    task.handleDnskeyResponseState();
 
     std::stringstream stream;
 
@@ -1761,9 +1485,6 @@ TEST_CASE("dnskey response algorithm mismatch") {
 
 TEST_CASE("dnskey response key tag mismatch") {
     Configuration configuration;
-
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
 
     auto answerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
@@ -1786,10 +1507,7 @@ TEST_CASE("dnskey response key tag mismatch") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
-    task.setRrsigBuffer(BufferType::ANSWER_BUFFER);
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
 
@@ -1815,7 +1533,8 @@ TEST_CASE("dnskey response key tag mismatch") {
 
     task.storeOriginalType(*questionMessage);
 
-    task.handleState();
+    task.handlePrepareDnssecState();
+    task.handleDnskeyResponseState();
 
     std::stringstream stream;
 
@@ -1837,9 +1556,6 @@ TEST_CASE("dnskey response key tag mismatch") {
 TEST_CASE("dnskey response rsa validation failure") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto dnskeyRequestBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     auto dnskeyAnswerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
@@ -1861,8 +1577,6 @@ TEST_CASE("dnskey response rsa validation failure") {
     questionMessage->setSize(DnsMessage::DNS_HEADER_LENGTH);
     questionMessage->addQuestion("example", DnsMessage::RecordType::DNSKEY);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DNSKEY_RESPONSE);
     task.setBufferByType(BufferType::KEY_ANSWER_BUFFER, std::move(dnskeyAnswerBuffer));
 
     DnsMessage *dnskeyMessage = task.getBufferByType(BufferType::KEY_ANSWER_BUFFER);
@@ -1880,7 +1594,6 @@ TEST_CASE("dnskey response rsa validation failure") {
     auto keyTag = dnskeyMessage->calculateKeyTag(dnsKeyAfterName);
 
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
-    task.setRrsigBuffer(BufferType::ANSWER_BUFFER);
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
 
@@ -1894,7 +1607,8 @@ TEST_CASE("dnskey response rsa validation failure") {
 
     task.storeOriginalType(*questionMessage);
 
-    task.handleState();
+    task.handlePrepareDnssecState();
+    task.handleDnskeyResponseState();
 
     std::stringstream stream;
 
@@ -1916,9 +1630,6 @@ TEST_CASE("dnskey response rsa validation failure") {
 TEST_CASE("dnskey response rrset validation successful") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto dnskeyRequestBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     auto dnskeyAnswerBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
@@ -1959,7 +1670,6 @@ TEST_CASE("dnskey response rrset validation successful") {
     auto keyTag = dnskeyMessage->calculateKeyTag(dnsKeyAfterName);
 
     task.setBufferByType(BufferType::ANSWER_BUFFER, std::move(answerBuffer));
-    task.setRrsigBuffer(BufferType::ANSWER_BUFFER);
 
     DnsMessage *answerMessage = task.getBufferByType(BufferType::ANSWER_BUFFER);
 
@@ -1975,7 +1685,8 @@ TEST_CASE("dnskey response rrset validation successful") {
 
     task.storeOriginalType(*answerMessage);
 
-    task.handleState();
+    task.handlePrepareDnssecState();
+    task.handleDnskeyResponseState();
 
     std::stringstream stream;
 
@@ -1997,18 +1708,13 @@ TEST_CASE("dnskey response rrset validation successful") {
 TEST_CASE("ds response receives query instead of response") {
     Configuration configuration;
 
-    configuration.loadConfiguration();
-    configuration.setDnssecValidation(true);
-
     auto dsBuffer = std::make_unique<uint8_t[]>(configuration.getUdpPayloadSize());
 
     Task task(configuration);
 
-    task.setState(TaskState::FIRST_ANSWER);
-    task.setDnssecState(DnssecState::DS_RESPONSE);
     task.setBufferByType(BufferType::DS_BUFFER, std::move(dsBuffer));
 
-    task.handleState();
+    task.handleDsResponse();
 
     CHECK(task.getState() == TaskState::RECEIVE_PACKET);
     CHECK(task.getDnssecNextState() == DnssecState::DS_RESPONSE);

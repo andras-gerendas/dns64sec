@@ -23,7 +23,6 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/ioctl.h>
 #include <syslog.h>
 #include <tuple>
 

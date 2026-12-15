@@ -41,7 +41,7 @@ tidy:
 	clang-tidy $(SOURCES) -header-filter=.* -checks='*',-llvm-*,-llvmlibc-*,-fuchsia-*,-altera-*,-hicpp-vararg,-cppcoreguidelines-pro-type-vararg,-hicpp-avoid-c-arrays,-modernize-avoid-c-arrays,-cppcoreguidelines-avoid-c-arrays,-cppcoreguidelines-pro-type-reinterpret-cast -extra-arg=-std=c++17 -extra-arg=-I$(INC_DIR)
 
 $(TEST_EXE): $(TEST_OBJECTS) $(OBJECTS_WO_MAIN)
-	$(CXX) $(CXXFLAGS) -Wl,--wrap=close,--wrap=ioctl,--wrap=recv,--wrap=sendto,--wrap=setsockopt,--wrap=socket,--wrap=time,--wrap=timerfd_settime -o $(TEST_EXE) $(OBJECTS_WO_MAIN) $(TEST_OBJECTS) $(LIBS)
+	$(CXX) $(CXXFLAGS) -Wl,--wrap=close,--wrap=recv,--wrap=sendto,--wrap=setsockopt,--wrap=socket,--wrap=time,--wrap=timerfd_settime -o $(TEST_EXE) $(OBJECTS_WO_MAIN) $(TEST_OBJECTS) $(LIBS)
 
 $(TARGET): $(OBJECTS)
 	$(CXX) $(CXXFLAGS) -o $(TARGET) $(OBJECTS) $(LIBS)
