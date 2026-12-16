@@ -737,7 +737,7 @@ TEST_CASE("drop short messages") {
 
     trompeloeil::sequence seq;
 
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
+    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, MSG_TRUNC))
         .IN_SEQUENCE(seq)
         .LR_SIDE_EFFECT({
             char* dest_buf = static_cast<char*>(_2);
@@ -774,7 +774,7 @@ TEST_CASE("skip to next resolver if socket closed by peer") {
 
     trompeloeil::sequence seq;
 
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
+    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, MSG_TRUNC))
         .IN_SEQUENCE(seq)
         .LR_SIDE_EFFECT({
             char* dest_buf = static_cast<char*>(_2);
@@ -805,7 +805,7 @@ TEST_CASE("receive packet without dnssec validation") {
 
     trompeloeil::sequence seq;
 
-    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, 0))
+    REQUIRE_CALL(mock, recv(-1, trompeloeil::_, trompeloeil::_, MSG_TRUNC))
         .IN_SEQUENCE(seq)
         .LR_SIDE_EFFECT({
             char* dest_buf = static_cast<char*>(_2);

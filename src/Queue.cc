@@ -313,13 +313,18 @@ void Queue::receiver_executor(uint16_t processor, uint16_t thread_id) {
 
             if (eventfd == udp_socket) {
                 /* TODO: Non-blocking, busy-wait? */
-                receive_length = recvfrom(udp_socket, buffer.get(), configuration.getUdpPayloadSize(), 0, reinterpret_cast<struct sockaddr *>(&sender),
+                receive_length = recvfrom(udp_socket, buffer.get(), configuration.getUdpPayloadSize(), MSG_TRUNC, reinterpret_cast<struct sockaddr *>(&sender),
                                           &sender_length);
 
                 if (0 < receive_length) {
                     /* As the DNS header is 12 bytes, everything below and erronous packets can be dropped */
                     if (DnsMessage::DNS_HEADER_LENGTH > receive_length) {
-                        syslog(LOG_DEBUG, "Ignoring frame on processor %u", processor);
+                        syslog(LOG_DEBUG, "Ignoring too small frame on processor %u", processor);
+                        continue;
+                    }
+
+                    if (receive_length > configuration.getUdpPayloadSize()) {
+                        syslog(LOG_DEBUG, "Ignoring too large frame on processor %u", processor);
                         continue;
                     }
 
@@ -361,6 +366,7 @@ void Queue::receiver_executor(uint16_t processor, uint16_t thread_id) {
 
                 length = ntohs(length);
 
+                /** Questions should be small so UDP payload size is enough */
                 if (length < DnsMessage::DNS_HEADER_LENGTH || length > configuration.getUdpPayloadSize()) {
                     continue;
                 }

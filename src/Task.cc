@@ -1725,7 +1725,7 @@ auto Task::receivePacket(BufferType type) -> bool {
     }
 
     if (current_socket->protocol == SocketProtocol::UDP) {
-        const ssize_t temp_receive_length = recv(current_socket->fd, buffer->getBuffer(), udpPayloadSize, 0);
+        const ssize_t temp_receive_length = recv(current_socket->fd, buffer->getBuffer(), udpPayloadSize, MSG_TRUNC);
 
         if (DnsMessage::DNS_HEADER_LENGTH > temp_receive_length) {
             if (0 < temp_receive_length) {
@@ -1733,6 +1733,12 @@ auto Task::receivePacket(BufferType type) -> bool {
             }
 
             syslog(LOG_ERR, "Couldn't receive query from resolver, err: %s", strerror(errno));
+            state = TaskState::NEXT_RESOLVER;
+            return false;
+        }
+
+        if (temp_receive_length > buffer->getCapacity()) {
+            syslog(LOG_ERR, "UDP packet (%ld) larger than buffer size (%u)", temp_receive_length, buffer->getCapacity());
             state = TaskState::NEXT_RESOLVER;
             return false;
         }
